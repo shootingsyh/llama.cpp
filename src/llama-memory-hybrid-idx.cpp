@@ -63,10 +63,27 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         hparams_idx.n_embd_head_k_mla_impl = model.hparams.indexer_head_size;
         hparams_idx.n_embd_head_v_mla_impl = model.hparams.indexer_head_size;
 
-        LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
+        // the indexer cache normally follows the attention K type (-ctk), so with -ctk q8_0 it is
+        // already q8_0. LLAMA_INDEXER_K_QUANT overrides it alone: q8, q4, fp8 or f16. the whole row
+        // (raw key | pooled key) shares one tensor and one type, set_rows/get_rows quantize and
+        // dequantize on the way in and out, so no other code changes
+        ggml_type type_idx = type_k;
+        if (const char * env = getenv("LLAMA_INDEXER_K_QUANT")) {
+            if      (strcmp(env, "q8")  == 0) { type_idx = GGML_TYPE_Q8_0;    }
+            else if (strcmp(env, "q4")  == 0) { type_idx = GGML_TYPE_Q4_0;    }
+            else if (strcmp(env, "fp8") == 0) { type_idx = GGML_TYPE_F8_E4M3; }
+            else if (strcmp(env, "f16") == 0) { type_idx = GGML_TYPE_F16;     }
+            else {
+                LLAMA_LOG_WARN("%s: LLAMA_INDEXER_K_QUANT=%s not one of q8/q4/fp8/f16, keeping %s\n",
+                        __func__, env, ggml_type_name(type_k));
+            }
+        }
+
+        LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells, type = %s\n",
+                __func__, kv_size, ggml_type_name(type_idx));
 
         return new llama_kv_cache(
-            model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
+            model, no_alloc, hparams_idx, type_idx, type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, "idx_");
     }()) {}
