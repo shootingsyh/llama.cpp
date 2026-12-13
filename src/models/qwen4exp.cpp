@@ -782,7 +782,13 @@ public:
         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
             return 0;
         }
-        return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
+        if (ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64) {
+            return 1;
+        }
+        // tiered KV keeps the same group as the device path: a wider group pads the cell list to
+        // n_group times one selection, so flash attention iterates mostly padding (measured: a
+        // group of 32 made prefill 3x slower and changed the grouping numerics vs the baseline)
+        return 8;
     }
 
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
@@ -1085,25 +1091,45 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
     const auto * mctx_cur = inp->mctx;
 
+    // tiered storage: the full K/V is in pinned host memory, only the selected rows are staged
+    const bool tiered = sel_rows != nullptr && mctx_cur->is_tiered(il);
+
     // store to KV cache
+    ggml_tensor * cpy_k_node = nullptr;
     {
         const auto & k_idxs = inp->get_k_idxs();
         const auto & v_idxs = inp->get_v_idxs();
 
-        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
-        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+        if (tiered) {
+            // one scatter launch for K and V (k_idxs and v_idxs address the same cells)
+            cpy_k_node = mctx_cur->cpy_kv_tiered(ctx0, k_cur, v_cur, k_idxs, il);
+            ggml_build_forward_expand(gf, cpy_k_node);
+        } else {
+            cpy_k_node = mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il);
+            ggml_build_forward_expand(gf, cpy_k_node);
+            ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+        }
     }
 
     ggml_tensor * q = q_cur;
-    ggml_tensor * k = mctx_cur->get_k(ctx0, il);
-    ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+
+    if (sel_rows == nullptr && mctx_cur->is_tiered(il)) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            LLAMA_LOG_WARN("%s: tiered KV without row lists, attention reads the host cache directly (slow)\n", __func__);
+        }
+    }
+
+    ggml_tensor * k = tiered ? nullptr : mctx_cur->get_k(ctx0, il);
+    ggml_tensor * v = tiered ? nullptr : mctx_cur->get_v(ctx0, il);
 
     ggml_tensor * cur = nullptr;
     if (sel_rows) {
         // one slice per group of tokens over the group's list of cells, K/V are shared by the slices
         const int64_t n_group  = sel->ne[1]/sel_rows->ne[1];
         const int64_t n_tokens = q->ne[2];
-        GGML_ASSERT(k->ne[3] == 1 && sel->ne[1] == n_group*sel_rows->ne[1]);
+        GGML_ASSERT((tiered || k->ne[3] == 1) && sel->ne[1] == n_group*sel_rows->ne[1]);
         sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], n_group, 1, sel_rows->ne[1]);
         cb(sel, "kq_mask_qsa", il);
 
@@ -1113,7 +1139,73 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         q = ggml_pad(ctx0, q, 0, 0, n_group*sel_rows->ne[1] - n_tokens, 0);
         cb(q, "q_qsa", il);
 
-        cur = build_attn_mha(q, k, v, sel, sel_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
+        if (!tiered) {
+            cur = build_attn_mha(q, k, v, sel, sel_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
+        } else {
+            // stage one chunk of groups at a time, as many as the staging holds, reused per chunk.
+            // the new tokens reach the host cache through cpy_k/cpy_v above, the fill reads them back
+            // with the rest of the selection, tail included
+            const int64_t n_res     = sel_rows->ne[0];
+            const int64_t n_groups  = sel_rows->ne[1];
+            // as many groups per chunk as the staging slices hold: each group keeps its own
+            // list and slice, flash attention covers the chunk as that many streams. joining
+            // the lists into one instead made every query iterate the other groups' lists as
+            // mask padding (4 groups joined: prefill 1600 vs 4330 tok/s), and one group per
+            // chunk serializes 64 small attentions per prompt ubatch (prefill 1294 tok/s)
+            int64_t chunk_max = std::max<int64_t>(1, mctx_cur->get_tiered_stg_rows()/(n_res + 1));
+            // diagnostic: LLAMA_KV_TIERED_CHUNK_GROUPS=N caps the groups per chunk
+            if (const char * env_chunk = getenv("LLAMA_KV_TIERED_CHUNK_GROUPS")) {
+                const int64_t want = atoll(env_chunk);
+                if (want > 0) {
+                    chunk_max = std::min(chunk_max, want);
+                }
+            }
+
+            for (int64_t g0 = 0; g0 < n_groups; g0 += chunk_max) {
+                const int64_t n_chunk = std::min(chunk_max, n_groups - g0);
+
+                ggml_tensor * sel_chunk  = ggml_view_4d(ctx0, sel, n_res, n_group, 1, n_chunk,
+                        sel->nb[1], sel->nb[2], sel->nb[3], g0*sel->nb[3]);
+                // one cont per chunk, not one cont of the whole list with chunk views into it:
+                // the fill overwrites its list in place, and several in-place fills aliasing
+                // segments of one tensor left a view whose buffer the scheduler could not
+                // resolve (GGML_ASSERT(buffer) in ggml_backend_buffer_get_type at startup).
+                // a private cont per chunk is the shape that ran before, at 15 extra launches
+                // per layer and prompt ubatch
+                ggml_tensor * rows_chunk = ggml_cont(ctx0, ggml_view_2d(ctx0, sel_rows, n_res, n_chunk,
+                        sel_rows->nb[1], g0*sel_rows->nb[1]));
+                // the fill reads host memory the graph does not track: depend on the cache writes
+                // of this layer and on the previous chunk/layer attention, which read the shared
+                // staging this fill overwrites. without these edges nothing orders the fill
+                // against either, on concurrent streams or in a captured graph
+                ggml_tensor * deps[]     = { cpy_k_node, tiered_prev_out };
+                ggml_tensor * kv_rows    = mctx_cur->build_tiered_fill(ctx0, rows_chunk, il, deps, tiered_prev_out ? 2 : 1);
+                cb(kv_rows, "tiered_kv_rows", il);
+
+                // expand in order: the fill must follow cpy_k/cpy_v (the tail rows are new) and the
+                // next chunk's fill must not overwrite the staging before this chunk attended
+                ggml_build_forward_expand(gf, kv_rows);
+
+                ggml_tensor * q_chunk = ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], n_group*n_chunk,
+                        q->nb[1], q->nb[2], g0*n_group*q->nb[2]);
+
+                ggml_tensor * k_chunk = mctx_cur->get_k_tiered(ctx0, il, n_res, n_chunk);
+                ggml_tensor * v_chunk = mctx_cur->get_v_tiered(ctx0, il, n_res, n_chunk);
+                ggml_tensor * out = build_attn_mha(q_chunk, k_chunk, v_chunk, sel_chunk, kv_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
+                ggml_build_forward_expand(gf, out);
+                tiered_prev_out = out;
+                if (cur != nullptr) {
+                    cur = ggml_concat(ctx0, cur, out, 1);
+                    // expand now, not at the end of the layer: the flash attention output carries
+                    // the f16 K/V conversion area in its allocation (151 MiB at 4 groups), and a
+                    // concat node placed after all chunks keeps every chunk output alive until
+                    // then, which is what inflated the compute buffer by ~1.9 GiB
+                    ggml_build_forward_expand(gf, cur);
+                } else {
+                    cur = out;
+                }
+            }
+        }
         cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_tokens, cur->nb[1], 0);
     } else {
         // the selection replaces the kq_mask: split it into the streams of the K view

@@ -169,6 +169,21 @@ public:
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
 
+    // tiered storage (env LLAMA_KV_TIERED): the full K/V of a layer lives in pinned host memory and a
+    // fixed-size staging tensor on the device holds the rows of one selection chunk (see build_tiered_fill)
+    bool is_tiered(int32_t il) const;
+    uint32_t get_tiered_stg_rows() const { return tiered_stg_rows; }
+
+    // staging views over the first n_rows staged rows: [n_embd_head, n_head_kv, n_rows, 1]
+    ggml_tensor * get_k_tiered(ggml_context * ctx, int32_t il, int64_t n_res, int64_t n_chunk) const;
+    ggml_tensor * get_v_tiered(ggml_context * ctx, int32_t il, int64_t n_res, int64_t n_chunk) const;
+
+    // copy the host rows listed in sel_rows ([n_res, n_groups] I32, -1 = padding) into the staging
+    // tensors, compacted in list order, and return the row list of the compacted rows for
+    // ggml_flash_attn_ext_rows. the returned view depends on the copy, so attention follows it
+    ggml_tensor * build_tiered_fill(ggml_context * ctx, ggml_tensor * sel_rows, int32_t il,
+            ggml_tensor ** deps = nullptr, int n_deps = 0) const;
+
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
     // The stream holding seq_id's cells.
@@ -213,6 +228,8 @@ public:
     // store k_cur and v_cur in the cache based on the provided head location
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const;
     ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const;
+    // tiered layers only: store K and V in one scatter launch (k_idxs == v_idxs)
+    ggml_tensor * cpy_kv_tiered(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * v_cur, ggml_tensor * idxs, int32_t il) const;
 
     //
     // preparation API
@@ -294,7 +311,22 @@ private:
 
         ggml_tensor * k_rot = nullptr;
         ggml_tensor * v_rot = nullptr;
+
+        // tiered storage only: device staging for the selected rows, k/v above are then in host memory
+        ggml_tensor * k_stg = nullptr;
+        ggml_tensor * v_stg = nullptr;
     };
+
+    // tiered storage: full K/V in pinned host memory, selected rows staged on the device
+    bool     tiered          = false;
+    uint32_t tiered_stg_rows = 0;
+
+    // staging shared by the tiered layers, null when no layer is tiered
+    ggml_tensor * tiered_k_stg = nullptr;
+    ggml_tensor * tiered_v_stg = nullptr;
+
+    // host buffer type the tiered K/V was allocated from, to detect a pageable fallback
+    ggml_backend_buffer_type_t tiered_buft_host = nullptr;
 
     bool v_trans = true;  // the value tensor is transposed
 
@@ -439,6 +471,14 @@ public:
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
 
+    // tiered storage, see llama_kv_cache
+    bool is_tiered(int32_t il) const;
+    uint32_t get_tiered_stg_rows() const;
+    ggml_tensor * get_k_tiered(ggml_context * ctx, int32_t il, int64_t n_res, int64_t n_chunk) const;
+    ggml_tensor * get_v_tiered(ggml_context * ctx, int32_t il, int64_t n_res, int64_t n_chunk) const;
+    ggml_tensor * build_tiered_fill(ggml_context * ctx, ggml_tensor * sel_rows, int32_t il,
+            ggml_tensor ** deps = nullptr, int n_deps = 0) const;
+
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
 
@@ -450,6 +490,7 @@ public:
     //   - v_idxs [n_tokens] or [n_tokens*n_embd_v_gqa] depending if V cache is transposed
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const;
     ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il) const;
+    ggml_tensor * cpy_kv_tiered(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * v_cur, ggml_tensor * idxs, int32_t il) const;
 
     // create destination indices for each head of the current batch for where it would be written in the KV cache
     // the indices address the global KV cache (not per stream) - this is not relevant for the user of this API, but

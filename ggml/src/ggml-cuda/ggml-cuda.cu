@@ -3192,6 +3192,24 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
         }
 
         if (res || memcmp(&graph->node_props[i], &prop, sizeof(prop)) != 0) {
+            if (!res && ggml_cuda_graph_debug_enabled()) {
+                // first differing node: name the field, a warmup that resets every call is
+                // otherwise indistinguishable from a graph that simply never captures
+                const ggml_tensor & old_node = graph->node_props[i].node;
+                const ggml_tensor & new_node = prop.node;
+                GGML_LOG_DEBUG("CUDA graph properties changed at node %d (%s, %s): type %d op %d ne %d nb %d "
+                        "op_params %d flags %d src %d view %d data %d buffer %d name %d extra %d\n",
+                        i, ggml_op_name(new_node.op), new_node.name,
+                        old_node.type != new_node.type, old_node.op != new_node.op,
+                        memcmp(old_node.ne, new_node.ne, sizeof(old_node.ne)) != 0,
+                        memcmp(old_node.nb, new_node.nb, sizeof(old_node.nb)) != 0,
+                        memcmp(old_node.op_params, new_node.op_params, sizeof(old_node.op_params)) != 0,
+                        old_node.flags != new_node.flags,
+                        memcmp(old_node.src, new_node.src, sizeof(old_node.src)) != 0,
+                        old_node.view_src != new_node.view_src || old_node.view_offs != new_node.view_offs,
+                        old_node.data != new_node.data, old_node.buffer != new_node.buffer,
+                        strcmp(old_node.name, new_node.name) != 0, old_node.extra != new_node.extra);
+            }
             graph->node_props[i] = prop;
             res = true;
         }

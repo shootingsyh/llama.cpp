@@ -37,6 +37,17 @@ typedef void (*to_fp16_rows_cuda_t)(const void * x, half * y,
 
 to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type);
 
+// sliced variant (tiered KV staging): n_slices contiguous slices of ne01 rows each, one list of
+// n_rows/n_slices entries per slice indexing rows within its slice, row 0 of each slice included.
+// one launch for all slices with a capped grid, entries are walked grid-stride: the lists are
+// mostly padding, and one warp block per entry costs more in block scheduling than the live
+// conversions (a prompt ubatch of tiered KV launched ~24M such blocks, the baseline full-cache
+// conversion ~1M). nullptr when the type has no sliced converter
+typedef void (*to_fp16_rows_sliced_cuda_t)(const void * x, half * y,
+    int64_t ne00, int64_t ne01, const int32_t * rows, int64_t n_rows, int64_t n_slices, cudaStream_t stream);
+
+to_fp16_rows_sliced_cuda_t ggml_get_to_fp16_rows_sliced_cuda(ggml_type type);
+
 template<typename dst_t, typename src_t>
  __host__ __device__ inline dst_t ggml_cuda_cast(src_t x) {
     if constexpr (std::is_same_v<dst_t, src_t>) {

@@ -943,6 +943,16 @@ void llama_context::sched_reserve() {
         }
     }
 
+    // full accounting per buffer type, printed on every run so a baseline and a variant
+    // (e.g. tiered KV, which moves context bytes to a host buffer type) compare line by line
+    // against nvidia-smi: whatever the device total does beyond model+context+compute here
+    // is driver-side (WSL2 pinned-host accounting, CUDA context, fragmentation)
+    for (const auto & [buft, data] : memory_breakdown()) {
+        LLAMA_LOG_WARN("%s: memory breakdown %10s: model = %8.2f MiB, context = %8.2f MiB, compute = %8.2f MiB\n",
+                __func__, ggml_backend_buft_name(buft),
+                data.model/1024.0/1024.0, data.context/1024.0/1024.0, data.compute/1024.0/1024.0);
+    }
+
     {
         const bool diff = n_nodes_pp != n_nodes_tg || n_splits_pp != n_splits_tg ||
                           n_inputs_pp != n_inputs_tg || n_input_tensors_pp != n_input_tensors_tg;
@@ -2986,6 +2996,19 @@ uint32_t llama_context::graph_max_nodes() const {
     // models with few tensors per layer (e.g. fused QKV)
     if (cparams.kv_quantized) {
         res += 16u*model.hparams.n_layer_all;
+    }
+
+    // tiered KV stages the selected rows one selection group (8 query tokens) at a time, each
+    // chunk adds a fill and a flash attention call per sparse layer, which the per-tensor
+    // estimate does not cover
+    const char * env_tiered = getenv("LLAMA_KV_TIERED");
+    if (env_tiered != nullptr && atoi(env_tiered) != 0 && model.arch == LLM_ARCH_QWEN4EXP) {
+        uint32_t n_sparse = 0;
+        for (uint32_t il = 0; il < model.hparams.n_layer_all; ++il) {
+            n_sparse += model.hparams.dsv4_compress_ratios[il] > 0;
+        }
+        const uint32_t n_chunks = (std::min(cparams.n_ctx, cparams.n_ubatch) + 7)/8;
+        res += 24u*n_chunks*std::max(1u, n_sparse);
     }
 
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
