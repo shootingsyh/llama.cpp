@@ -3212,6 +3212,10 @@ struct llama_model_qwen4exp : public llama_model_base {
         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
         llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
 
+        // tiered KV: output of the last staged attention chunk, the next fill overwrites the
+        // shared staging and must follow it (see build_attn_qsa)
+        ggml_tensor * tiered_prev_out = nullptr;
+
         // QSA: the additive mask [n_kv, n_tokens] of the top blocks and the tail
         // with inp_kpool->n_group > 0: the selected cells per group of n_group tokens in sel_rows [n_res, n_groups]
         // and each token's mask over its group's list [n_res, n_groups*n_group], the last group padded with -inf rows

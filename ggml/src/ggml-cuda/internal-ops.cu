@@ -2,6 +2,9 @@
 #include "top-k-mask.cuh"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <deque>
 
 #define CUDA_SAXPY_BLOCK_SIZE 256
 
@@ -453,6 +456,138 @@ static __global__ void cache_fill(
     }
 }
 
+// many small rows: one warp per row, the rows in parallel. the serial loop above is for the few
+// large rows of the expert cache, it leaves the bus idle on thousands of small rows
+static __global__ void cache_fill_rows(
+        const int32_t * fills_ptr, const char * host_ptr, char * dst_ptr, const int n, const int64_t row_size) {
+    const int32_t * GGML_CUDA_RESTRICT fills = fills_ptr;
+    const char    * GGML_CUDA_RESTRICT host  = host_ptr;
+    char          * GGML_CUDA_RESTRICT dst   = dst_ptr;
+
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+
+    const int lane = threadIdx.x % 32;
+    const int warp = (blockIdx.x*blockDim.x + threadIdx.x)/32;
+    const int n_warp = gridDim.x*blockDim.x/32;
+
+    for (int k = warp; k < n; k += n_warp) {
+        const int32_t src_row = fills[n + k];
+        if (src_row < 0) {
+            continue;
+        }
+        const char * s = host + src_row*row_size;
+        char       * d = dst  + fills[k]*row_size;
+
+        int64_t n_vec = 0;
+        if ((((uintptr_t) s | (uintptr_t) d) & 15) == 0) {
+            const int4 * s4 = (const int4 *) s;
+            int4       * d4 = (int4 *) d;
+            n_vec = row_size/16;
+            for (int64_t i = lane; i < n_vec; i += 32) {
+                d4[i] = s4[i];
+            }
+        }
+        for (int64_t i = 16*n_vec + lane; i < row_size; i += 32) {
+            d[i] = s[i];
+        }
+    }
+}
+
+// identity dst rows and a second host/dst pair in the same launch (tiered KV stages K and V
+// together): fills[k] is the host row for list entry k, -1 for padding. the list holds one
+// group list per staging slice of slice_len entries: a live entry is staged at row
+// k + k/slice_len + 1 (each slice starts with a sentinel row) and fills[k] is overwritten with
+// its row within the slice, k % slice_len + 1. padding stays -1 and is not touched:
+// flash attention reads row 0 for negative entries (the staging row 0 is a zero sentinel that
+// is never written) and the q8->f16 row conversion skips negative entries. the list length is
+// the group capacity (n_group selections), most of it padding, so touching padding rows here
+// would write almost the whole staging buffer on every fill
+// LANES threads copy one row, a warp covers 32/LANES rows. at LANES=32 a 544 B q8 row is two
+// int4 loads per lane (the second only 2 lanes wide) and the warp load is one contiguous 512 B
+// span, i.e. four 128 B sectors: coalescing is already exact, so what can still vary is how many
+// independent host reads each warp keeps in flight. smaller LANES gives each lane more loads
+// (all issued before the stores) and fewer, busier warps. LLAMA_KV_TIERED_FILL_LANES=8|16|32
+// picks at launch for A/B; live_counter (timing only) counts non-padding entries
+template <int LANES>
+static __global__ void cache_fill_rows2(
+        int32_t * fills_ptr, const char * host0_ptr, char * dst0_ptr,
+        const char * host1_ptr, char * dst1_ptr, const int n, const int64_t row_size,
+        const int slice_len, int * live_counter) {
+    int32_t    * GGML_CUDA_RESTRICT fills = fills_ptr;
+    const char * GGML_CUDA_RESTRICT host0 = host0_ptr;
+    char       * GGML_CUDA_RESTRICT dst0  = dst0_ptr;
+    const char * GGML_CUDA_RESTRICT host1 = host1_ptr;
+    char       * GGML_CUDA_RESTRICT dst1  = dst1_ptr;
+
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+
+    const int lane   = threadIdx.x % LANES;
+    const int group  = (blockIdx.x*blockDim.x + threadIdx.x)/LANES;
+    const int n_group = gridDim.x*blockDim.x/LANES;
+
+    for (int k = group; k < n; k += n_group) {
+        if (k % slice_len == 0) {
+            // zero this slice's sentinel row: the slice layout follows the list length, which
+            // changes with context size, so a sentinel row can hold a live row staged under a
+            // previous layout instead of the zero from allocation time
+            char * z0 = dst0 + (k + k/slice_len)*row_size;
+            char * z1 = dst1 + (k + k/slice_len)*row_size;
+            for (int64_t i = lane; i < row_size; i += LANES) {
+                z0[i] = 0;
+                z1[i] = 0;
+            }
+        }
+        const int32_t src_row = fills[k];
+        if (src_row < 0) {
+            continue; // padding, see above: no copy, no zeroing, the entry stays -1
+        }
+        const int dst_row = k + k/slice_len + 1;
+        if (lane == 0) {
+            fills[k] = k % slice_len + 1;
+            if (live_counter != nullptr) {
+                atomicAdd(live_counter, 1);
+            }
+        }
+        const char * s0 = host0 + src_row*row_size;
+        char       * d0 = dst0  + dst_row*row_size;
+        const char * s1 = host1 + src_row*row_size;
+        char       * d1 = dst1  + dst_row*row_size;
+
+        int64_t n_vec = 0;
+        if ((((uintptr_t) s0 | (uintptr_t) d0 | (uintptr_t) s1 | (uintptr_t) d1) & 15) == 0) {
+            const int4 * s04 = (const int4 *) s0;
+            int4       * d04 = (int4 *) d0;
+            const int4 * s14 = (const int4 *) s1;
+            int4       * d14 = (int4 *) d1;
+            n_vec = row_size/16;
+            // issue every host read before any store: the reads are the long-latency part
+            // (pinned host over PCIe), the stores drain into L2
+            int4 a[8];
+            int4 b[8];
+            int  m = 0;
+            for (int64_t i = lane; i < n_vec && m < 8; i += LANES, ++m) {
+                a[m] = s04[i];
+                b[m] = s14[i];
+            }
+            m = 0;
+            for (int64_t i = lane; i < n_vec && m < 8; i += LANES, ++m) {
+                d04[i] = a[m];
+                d14[i] = b[m];
+            }
+            for (int64_t i = lane + 8*LANES; i < n_vec; i += LANES) {
+                d04[i] = s04[i];
+                d14[i] = s14[i];
+            }
+        }
+        for (int64_t i = 16*n_vec + lane; i < row_size; i += LANES) {
+            d0[i] = s0[i];
+            d1[i] = s1[i];
+        }
+    }
+}
+
 // ggml_internal_cache_fill: copy rows from host memory to rows of a tensor
 // args: fills I32 [n, 2 or more]: the row of the tensor, then the row of the host memory to copy there, -1 for none
 //       rows  any type, the rows are the slices of dimension dim
@@ -464,27 +599,66 @@ static const char * ggml_cuda_internal_cache_fill_host(const ggml_tensor * op) {
     return (const char *) (intptr_t) addr;
 }
 
+// cudaPointerGetAttributes on every scheduler pass is wasteful: the host allocations are
+// fixed for the life of a context, cache the verdict per address
+static bool tiered_host_ptr_ok(const char * host) {
+    struct entry { const char * ptr; bool ok; };
+    static entry cache[64] = {};
+    static int   n_cache   = 0;
+    for (int i = 0; i < n_cache; ++i) {
+        if (cache[i].ptr == host) {
+            return cache[i].ok;
+        }
+    }
+    cudaPointerAttributes attr;
+    bool ok = cudaPointerGetAttributes(&attr, host) == cudaSuccess &&
+              attr.type == cudaMemoryTypeHost && attr.devicePointer == host;
+    if (!ok) {
+        (void) cudaGetLastError();
+        fprintf(stderr, "ggml_internal_cache: host %p is not registered pinned memory\n", (const void *) host);
+    }
+    if (n_cache < 64) {
+        cache[n_cache++] = { host, ok };
+    }
+    return ok;
+}
+
 static bool ggml_cuda_internal_cache_fill_supported(const ggml_tensor * op) {
     const ggml_tensor * fills = op->src[0];
     const ggml_tensor * rows  = op->src[1];
     const int32_t       dim   = op->op_params[GGML_INTERNAL_OP_PARAMS + 2];
+    // identity mode: fills is the host row list itself, src[2] is a second dst tensor whose host
+    // address follows the first in the params, further srcs are ordering deps only
+    const bool          ident = op->op_params[GGML_INTERNAL_OP_PARAMS + 5] != 0;
 
-    if (fills == nullptr || fills->type != GGML_TYPE_I32 || !ggml_is_contiguous(fills) || fills->ne[1] < 2 ||
+    if (fills == nullptr || fills->type != GGML_TYPE_I32 || !ggml_is_contiguous(fills) || fills->ne[1] < (ident ? 1 : 2) ||
             rows == nullptr || dim < 0 || dim >= GGML_MAX_DIMS || !ggml_is_contiguous(rows)) {
+        fprintf(stderr, "ggml_internal_cache_fill: bad shapes ident %d dim %d fills ne = [%lld, %lld] cont %d rows cont %d\n",
+                (int) ident, dim,
+                fills ? (long long) fills->ne[0] : -1, fills ? (long long) fills->ne[1] : -1,
+                fills ? (int) ggml_is_contiguous(fills) : -1, rows ? (int) ggml_is_contiguous(rows) : -1);
+        return false;
+    }
+    if (ident && (op->src[2] == nullptr || !ggml_is_contiguous(op->src[2]) || op->src[2]->nb[dim] != rows->nb[dim])) {
+        fprintf(stderr, "ggml_internal_cache_fill: bad second dst cont %d nb %zu vs rows nb %zu\n",
+                op->src[2] ? (int) ggml_is_contiguous(op->src[2]) : -1,
+                op->src[2] ? op->src[2]->nb[dim] : 0, rows->nb[dim]);
         return false;
     }
 
     // the device must be able to read the host memory at its host address, a graph that is only measured has none
-    const char * host = ggml_cuda_internal_cache_fill_host(op);
-    if (host == nullptr) {
-        return true;
+    const char * hosts[2] = { ggml_cuda_internal_cache_fill_host(op), nullptr };
+    if (ident) {
+        int64_t addr;
+        memcpy(&addr, &op->op_params[GGML_INTERNAL_OP_PARAMS + 3], sizeof(addr));
+        hosts[1] = (const char *) (intptr_t) addr;
     }
-    cudaPointerAttributes attr;
-    if (cudaPointerGetAttributes(&attr, host) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return false;
+    for (const char * host : hosts) {
+        if (host != nullptr && !tiered_host_ptr_ok(host)) {
+            return false;
+        }
     }
-    return attr.type == cudaMemoryTypeHost && attr.devicePointer == host;
+    return true;
 }
 
 static bool cache_overlap(const ggml_tensor * a, const ggml_tensor * b) {
@@ -517,6 +691,96 @@ static void cache_join_fills(ggml_backend_cuda_context & ctx) {
     as.fills.clear();
 }
 
+
+// tiered KV diagnostics, identity fills only:
+//   LLAMA_KV_TIERED_FILL_MAIN=1  launch on the main stream, no side stream and no event join:
+//                                separates the join/sync cost from the copy itself
+//   LLAMA_KV_TIERED_FILL_FAKE=1  copy each staging row onto itself (device to device, same
+//                                kernel and sync, no bus traffic): separates bus from launch/join
+//   LLAMA_KV_TIERED_TIMING=1     event-time the fill kernels, print aggregate every 200 fills
+static bool tiered_fill_env(const char * name) {
+    const char * v = getenv(name);
+    return v != nullptr && atoi(v) != 0;
+}
+
+struct tiered_fill_timing {
+    struct pending { cudaEvent_t start; cudaEvent_t end; int64_t bytes; int64_t rows; int64_t row_size; };
+    std::deque<pending> queue;
+    int64_t n_done = 0;
+    int64_t bytes_done = 0;
+    int64_t rows_done = 0;
+    double  ms_done = 0;
+    int64_t n_reported = 0;
+    // device counter of live (non-padding) entries, incremented by the kernel: capacity bytes
+    // overstate the bus traffic by the padding share, live rows give the real figure
+    int *   live_counter = nullptr;
+    int64_t live_read    = 0; // counter value already attributed to finished fills
+    int64_t live_done    = 0;
+    int64_t live_bytes   = 0;
+    int64_t n_launched   = 0; // fills queued for timing, done lags behind under load
+    bool    quiet        = false; // scatter queue: caller prints its own line
+    // interval buckets by list capacity: decode lists are small, prompt lists are the full
+    // selection, cumulative averages over both hide where the time goes
+    struct bucket { int64_t n = 0; double ms = 0; int64_t live = 0; int64_t rows = 0; };
+    bucket  b_small, b_large;       // since the last report
+    int64_t small_max = 8192;
+};
+
+static void tiered_fill_timing_poll(tiered_fill_timing & t) {
+    while (!t.queue.empty()) {
+        auto & p = t.queue.front();
+        if (cudaEventQuery(p.end) != cudaSuccess) {
+            (void) cudaGetLastError();
+            break;
+        }
+        float ms = 0;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, p.start, p.end));
+        CUDA_CHECK(cudaEventDestroy(p.start));
+        CUDA_CHECK(cudaEventDestroy(p.end));
+        t.queue.pop_front();
+        t.n_done++;
+        t.bytes_done += p.bytes;
+        t.rows_done += p.rows;
+        t.ms_done += ms;
+        tiered_fill_timing::bucket & b = p.rows <= t.small_max ? t.b_small : t.b_large;
+        b.n++;
+        b.ms += ms;
+        b.rows += p.rows;
+        if (t.live_counter != nullptr) {
+            // the end event is complete, so this read does not wait on the fill; fills still
+            // in flight on other streams may already have added to the counter, which only
+            // shifts attribution between neighbouring fills, not the aggregate
+            int live_now = 0;
+            CUDA_CHECK(cudaMemcpy(&live_now, t.live_counter, sizeof(live_now), cudaMemcpyDeviceToHost));
+            const int64_t live = (int64_t) live_now - t.live_read;
+            t.live_read = live_now;
+            t.live_done += live;
+            t.live_bytes += 2*live*p.row_size; // K and V
+            (p.rows <= t.small_max ? t.b_small : t.b_large).live += live;
+        }
+    }
+    if (!t.quiet && t.n_done - t.n_reported >= 200) {
+        t.n_reported = t.n_done;
+        fprintf(stderr, "tiered fill timing: %lld fills done of %lld launched (queue %lld), "
+                "%.0f live rows/fill of %.0f capacity, "
+                "kernel %.2f ms total, %.1f us/fill, live %.1f MiB, %.2f GiB/s effective\n",
+                (long long) t.n_done, (long long) t.n_launched, (long long) t.queue.size(),
+                (double) t.live_done/t.n_done, (double) t.rows_done/t.n_done,
+                t.ms_done, 1000.0*t.ms_done/t.n_done, t.live_bytes/1024.0/1024.0,
+                t.ms_done > 0 ? t.live_bytes/1024.0/1024.0/1024.0/(t.ms_done/1000.0) : 0.0);
+        for (int i = 0; i < 2; ++i) {
+            const tiered_fill_timing::bucket & b = i == 0 ? t.b_small : t.b_large;
+            if (b.n > 0) {
+                fprintf(stderr, "tiered fill timing interval %s: %lld fills, %.1f us/fill, %.0f live rows/fill of %.0f capacity\n",
+                        i == 0 ? "small(decode)" : "large(prompt)", (long long) b.n,
+                        1000.0*b.ms/b.n, (double) b.live/b.n, (double) b.rows/b.n);
+            }
+        }
+        t.b_small = {};
+        t.b_large = {};
+    }
+}
+
 // the copies run on side streams next to the nodes after them, until a node takes the result of one of them:
 // the cached rows are read while the missing ones are copied, and the copies of a layer run next to each other
 static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -534,14 +798,247 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
         }
     }
 
-    cudaStream_t side = cache_side_stream(as, as.fills.size() % CUDA_CACHE_FILL_STREAMS);
-    cache_stream_wait(as, side, ctx.stream());
-    as.fills.push_back(dst);
+    const int  n     = (int) dst->ne[0];
+    const bool ident = dst->op_params[GGML_INTERNAL_OP_PARAMS + 5] != 0;
+    // identity fills (tiered KV) always run on the main stream: flash attention reads the
+    // staging right after, so a side stream overlaps nothing and only adds an event join per
+    // layer, and a side stream launch during CUDA graph capture is not captured at all
+    const bool main_stream = ident;
+
+    cudaStream_t side = ctx.stream();
+    if (!main_stream) {
+        side = cache_side_stream(as, as.fills.size() % CUDA_CACHE_FILL_STREAMS);
+        cache_stream_wait(as, side, ctx.stream());
+        as.fills.push_back(dst);
+    }
 
     // the result is the list, in place
-    const ggml_cuda_kernel_launch_params launch_params(dim3(CUDA_CACHE_FILL_BLOCKS), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
-    ggml_cuda_kernel_launch(cache_fill, launch_params,
-        (const int32_t *) dst->data, host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim]);
+    if (ident) {
+        int64_t addr_v;
+        memcpy(&addr_v, &dst->op_params[GGML_INTERNAL_OP_PARAMS + 3], sizeof(addr_v));
+        const bool fake = tiered_fill_env("LLAMA_KV_TIERED_FILL_FAKE");
+        const char * host0 = fake ? (const char *) rows->data       : host;
+        const char * host1 = fake ? (const char *) dst->src[2]->data : (const char *) (intptr_t) addr_v;
+
+        static tiered_fill_timing timing;
+        const bool do_timing = tiered_fill_env("LLAMA_KV_TIERED_TIMING");
+        if (do_timing && timing.live_counter == nullptr) {
+            CUDA_CHECK(cudaMalloc(&timing.live_counter, sizeof(int)));
+            CUDA_CHECK(cudaMemset(timing.live_counter, 0, sizeof(int)));
+        }
+        cudaEvent_t ev_start = nullptr, ev_end = nullptr;
+        if (do_timing) {
+            cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+            CUDA_CHECK(cudaStreamIsCapturing(side, &capture));
+            if (capture == cudaStreamCaptureStatusNone) {
+                CUDA_CHECK(cudaEventCreate(&ev_start));
+                CUDA_CHECK(cudaEventCreate(&ev_end));
+                CUDA_CHECK(cudaEventRecord(ev_start, side));
+            }
+        }
+
+        const int blocks = std::min((n + 7)/8, 1024);
+        const ggml_cuda_kernel_launch_params launch_params(dim3(blocks), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
+        int * live_counter = do_timing ? timing.live_counter : nullptr;
+        const int slice_len = dst->op_params[GGML_INTERNAL_OP_PARAMS + 6] > 0 ?
+            dst->op_params[GGML_INTERNAL_OP_PARAMS + 6] : n;
+        const char * env_lanes = getenv("LLAMA_KV_TIERED_FILL_LANES");
+        const int lanes = env_lanes != nullptr ? atoi(env_lanes) : 32;
+        if (lanes == 8) {
+            ggml_cuda_kernel_launch(cache_fill_rows2<8>, launch_params,
+                (int32_t *) dst->data, host0, (char *) rows->data,
+                host1, (char *) dst->src[2]->data, n, (int64_t) rows->nb[dim], slice_len, live_counter);
+        } else if (lanes == 16) {
+            ggml_cuda_kernel_launch(cache_fill_rows2<16>, launch_params,
+                (int32_t *) dst->data, host0, (char *) rows->data,
+                host1, (char *) dst->src[2]->data, n, (int64_t) rows->nb[dim], slice_len, live_counter);
+        } else {
+            ggml_cuda_kernel_launch(cache_fill_rows2<32>, launch_params,
+                (int32_t *) dst->data, host0, (char *) rows->data,
+                host1, (char *) dst->src[2]->data, n, (int64_t) rows->nb[dim], slice_len, live_counter);
+        }
+
+        if (ev_start != nullptr) {
+            CUDA_CHECK(cudaEventRecord(ev_end, side));
+            tiered_fill_timing::pending p;
+            p.start = ev_start;
+            p.end   = ev_end;
+            p.bytes = 2*(int64_t) n*rows->nb[dim];
+            p.rows  = n;
+            p.row_size = (int64_t) rows->nb[dim];
+            timing.queue.push_back(p);
+            timing.n_launched++;
+            tiered_fill_timing_poll(timing);
+        }
+    } else if (n >= 1024) {
+        const int blocks = std::min((n + 7)/8, 1024);
+        const ggml_cuda_kernel_launch_params launch_params(dim3(blocks), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
+        ggml_cuda_kernel_launch(cache_fill_rows, launch_params,
+            (const int32_t *) dst->data, host, (char *) rows->data, n, (int64_t) rows->nb[dim]);
+    } else {
+        const ggml_cuda_kernel_launch_params launch_params(dim3(CUDA_CACHE_FILL_BLOCKS), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
+        ggml_cuda_kernel_launch(cache_fill, launch_params,
+            (const int32_t *) dst->data, host, (char *) rows->data, n, (int64_t) rows->nb[dim]);
+    }
+}
+
+// ggml_internal_cache_scatter: copy rows of a device tensor to rows of host memory, the inverse
+// of the fill. tiered KV writes new cache rows this way: a set_rows into the host cache tensor
+// would be assigned to the CPU backend (the CUDA backend does not support the host buffer type),
+// splitting the graph and synchronizing at every sparse layer
+// args: rows [row_elems, n] any type, idxs I64 [n]: the host row of each, params: host address
+// the result is rows, in place, so a node that must follow the writes can depend on it
+// src1/host1 are the optional second pair (tiered KV writes K and V in one launch)
+static __global__ void cache_scatter_rows(
+        const char * src_ptr, const int64_t * idxs_ptr, char * host_ptr,
+        const char * src1_ptr, char * host1_ptr,
+        const int n, const int64_t row_size, const int64_t src_stride, const int64_t src1_stride) {
+    const char    * GGML_CUDA_RESTRICT src   = src_ptr;
+    const char    * GGML_CUDA_RESTRICT src1  = src1_ptr;
+    const int64_t * GGML_CUDA_RESTRICT idxs  = idxs_ptr;
+    char          * GGML_CUDA_RESTRICT host  = host_ptr;
+    char          * GGML_CUDA_RESTRICT host1 = host1_ptr;
+
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+
+    const int lane   = threadIdx.x % 32;
+    const int warp   = (blockIdx.x*blockDim.x + threadIdx.x)/32;
+    const int n_warp = gridDim.x*blockDim.x/32;
+
+    for (int k = warp; k < n; k += n_warp) {
+        const char * s  = src  + k*src_stride;
+        char       * d  = host + idxs[k]*row_size;
+        const char * s1 = src1  != nullptr ? src1  + k*src1_stride : nullptr;
+        char       * d1 = host1 != nullptr ? host1 + idxs[k]*row_size : nullptr;
+
+        int64_t n_vec = 0;
+        if ((((uintptr_t) s | (uintptr_t) d | (uintptr_t) s1 | (uintptr_t) d1) & 15) == 0) {
+            const int4 * s4  = (const int4 *) s;
+            int4       * d4  = (int4 *) d;
+            const int4 * s14 = (const int4 *) s1;
+            int4       * d14 = (int4 *) d1;
+            n_vec = row_size/16;
+            for (int64_t i = lane; i < n_vec; i += 32) {
+                d4[i] = s4[i];
+                if (d14 != nullptr) {
+                    d14[i] = s14[i];
+                }
+            }
+        }
+        for (int64_t i = 16*n_vec + lane; i < row_size; i += 32) {
+            d[i] = s[i];
+            if (d1 != nullptr) {
+                d1[i] = s1[i];
+            }
+        }
+    }
+}
+
+static bool ggml_cuda_internal_cache_scatter_supported(const ggml_tensor * op) {
+    const ggml_tensor * rows = op->src[0];
+    const ggml_tensor * idxs = op->src[1];
+    const bool          pair = op->op_params[GGML_INTERNAL_OP_PARAMS + 4] != 0;
+    const ggml_tensor * rows1 = pair ? op->src[2] : nullptr;
+
+    if (rows == nullptr || idxs == nullptr || idxs->type != GGML_TYPE_I64 || !ggml_is_contiguous(idxs) ||
+            rows->ne[1] != idxs->ne[0] ||
+            (pair && (rows1 == nullptr || rows1->ne[0] != rows->ne[0] || rows1->ne[1] != rows->ne[1]))) {
+        fprintf(stderr, "ggml_internal_cache_scatter: bad shapes rows ne = [%lld, %lld] idxs type %d ne0 %lld pair %d\n",
+                rows ? (long long) rows->ne[0] : -1, rows ? (long long) rows->ne[1] : -1,
+                idxs ? (int) idxs->type : -1, idxs ? (long long) idxs->ne[0] : -1, (int) pair);
+        return false;
+    }
+    const char * host = ggml_cuda_internal_cache_fill_host(op);
+    if (host == nullptr) {
+        return true;
+    }
+    if (!tiered_host_ptr_ok(host)) {
+        return false;
+    }
+    if (pair) {
+        int64_t addr;
+        memcpy(&addr, &op->op_params[GGML_INTERNAL_OP_PARAMS + 2], sizeof(addr));
+        const char * host1 = (const char *) (intptr_t) addr;
+        if (host1 != nullptr && !tiered_host_ptr_ok(host1)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void ggml_cuda_internal_cache_scatter(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * rows = dst->src[0];
+    const ggml_tensor * idxs = dst->src[1];
+    char * host = const_cast<char *>(ggml_cuda_internal_cache_fill_host(dst));
+    GGML_ASSERT(host != nullptr);
+
+    // on the main stream: the fill that reads these rows back waits for the main stream, and the
+    // rows are few (one per new token), so there is nothing to overlap
+    const int n = (int) rows->ne[1];
+    const int blocks = std::min((n + 7)/8, 1024);
+    const ggml_cuda_kernel_launch_params launch_params(dim3(blocks), dim3(CUDA_CACHE_BLOCK_SIZE), 0, ctx.stream());
+
+    // LLAMA_KV_TIERED_TIMING also event-times the scatter: it writes pinned host on the main
+    // stream, so if it stalls, every sparse layer pays it in series
+    static tiered_fill_timing timing = [] { tiered_fill_timing t; t.quiet = true; t.small_max = 8; return t; }();
+    const bool do_timing = tiered_fill_env("LLAMA_KV_TIERED_TIMING");
+    cudaEvent_t ev_start = nullptr, ev_end = nullptr;
+    if (do_timing) {
+        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &capture));
+        if (capture == cudaStreamCaptureStatusNone) {
+            CUDA_CHECK(cudaEventCreate(&ev_start));
+            CUDA_CHECK(cudaEventCreate(&ev_end));
+            CUDA_CHECK(cudaEventRecord(ev_start, ctx.stream()));
+        }
+    }
+
+    const bool pair = dst->op_params[GGML_INTERNAL_OP_PARAMS + 4] != 0;
+    const ggml_tensor * rows1 = pair ? dst->src[2] : nullptr;
+    char * host1 = nullptr;
+    if (pair) {
+        int64_t addr;
+        memcpy(&addr, &dst->op_params[GGML_INTERNAL_OP_PARAMS + 2], sizeof(addr));
+        host1 = (char *) (intptr_t) addr;
+    }
+    // diagnostic: LLAMA_KV_TIERED_SKIP_SCATTER=1 drops the host writes (stale KV, wrong output)
+    // to price the scatter path in the decode increment
+    if (!tiered_fill_env("LLAMA_KV_TIERED_SKIP_SCATTER")) {
+        ggml_cuda_kernel_launch(cache_scatter_rows, launch_params,
+            (const char *) rows->data, (const int64_t *) idxs->data, host,
+            rows1 ? (const char *) rows1->data : nullptr, host1, n,
+            (int64_t) ggml_row_size(rows->type, rows->ne[0]), (int64_t) rows->nb[1],
+            rows1 ? (int64_t) rows1->nb[1] : 0);
+    }
+
+    if (ev_start != nullptr) {
+        CUDA_CHECK(cudaEventRecord(ev_end, ctx.stream()));
+        tiered_fill_timing::pending p;
+        p.start = ev_start;
+        p.end   = ev_end;
+        p.bytes = (int64_t) n*ggml_row_size(rows->type, rows->ne[0]);
+        p.rows  = n;
+        p.row_size = 0; // live counter is fill-only, keep live_bytes at zero here
+        timing.queue.push_back(p);
+        const int64_t before = timing.n_done;
+        tiered_fill_timing_poll(timing);
+        if (timing.n_done/200 != before/200) {
+            fprintf(stderr, "tiered scatter timing: %lld scatters, %.1f rows/scatter, kernel %.2f ms total, %.1f us/scatter\n",
+                    (long long) timing.n_done, (double) timing.rows_done/timing.n_done,
+                    timing.ms_done, 1000.0*timing.ms_done/timing.n_done);
+            for (int i = 0; i < 2; ++i) {
+                const tiered_fill_timing::bucket & b = i == 0 ? timing.b_small : timing.b_large;
+                if (b.n > 0) {
+                    fprintf(stderr, "tiered scatter timing interval %s: %lld scatters, %.1f us/scatter, %.1f rows/scatter\n",
+                            i == 0 ? "small(decode)" : "large(prompt)", (long long) b.n,
+                            1000.0*b.ms/b.n, (double) b.rows/b.n);
+                }
+            }
+            timing.b_small = {};
+            timing.b_large = {};
+        }
+    }
 }
 
 // ggml_internal_cache_book: the part of ggml_internal_cache_assign that its result does not need, in place on lru:
@@ -667,6 +1164,7 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },
     { "ggml_internal_cache_fill",   ggml_cuda_internal_cache_fill_supported,   ggml_cuda_internal_cache_fill   },
+    { "ggml_internal_cache_scatter", ggml_cuda_internal_cache_scatter_supported, ggml_cuda_internal_cache_scatter },
 #endif
 };
 

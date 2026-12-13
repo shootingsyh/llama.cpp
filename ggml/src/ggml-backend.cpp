@@ -251,7 +251,9 @@ ggml_backend_buffer_t ggml_backend_buffer_init(
 }
 
 const char * ggml_backend_buffer_name(ggml_backend_buffer_t buffer) {
-    return ggml_backend_buft_name(ggml_backend_buffer_get_type(buffer));
+    // a view of a tensor the allocator has not placed yet has no buffer, callers that only
+    // ask where a tensor lives (split input copy, logging) must not abort on it
+    return buffer ? ggml_backend_buft_name(ggml_backend_buffer_get_type(buffer)) : "NULL";
 }
 
 void ggml_backend_buffer_free(ggml_backend_buffer_t buffer) {
@@ -322,7 +324,7 @@ size_t ggml_backend_buffer_get_alloc_size(ggml_backend_buffer_t buffer, const st
 }
 
 bool ggml_backend_buffer_is_host(ggml_backend_buffer_t buffer) {
-    return ggml_backend_buft_is_host(ggml_backend_buffer_get_type(buffer));
+    return buffer && ggml_backend_buft_is_host(ggml_backend_buffer_get_type(buffer));
 }
 
 void ggml_backend_buffer_set_usage(ggml_backend_buffer_t buffer, enum ggml_backend_buffer_usage usage) {
