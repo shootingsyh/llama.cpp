@@ -291,9 +291,12 @@ static void dequantize_block_q8_0_f16_rows_cuda(const void * vx, half * y, const
         const int32_t * rows, const int64_t n_rows, cudaStream_t stream) {
     const int64_t nparts     = (ne00 + CUDA_Q8_0_NE_ALIGN - 1) / CUDA_Q8_0_NE_ALIGN;
     const int64_t nparts_all = (ne00*ne01 + CUDA_Q8_0_NE_ALIGN - 1) / CUDA_Q8_0_NE_ALIGN;
-    // convert all of the data if that needs fewer blocks (not elements), so this never launches more blocks than the full conversion
+    // convert all of the data if that needs fewer blocks (not elements), so this never launches more blocks than the full conversion.
+    // a list no longer than the tensor itself (tiered KV staging: one entry per staging row, most of
+    // them negative padding the kernel skips) stays on the row path: the full conversion would
+    // dequantize the whole staging buffer, padding included, on every chunk
     // the kernel reads int so a row has to start at a multiple of sizeof(int)
-    if ((n_rows + 1)*nparts >= nparts_all || nparts > 65535 || (ne00/QK8_0*sizeof(block_q8_0)) % sizeof(int) != 0) {
+    if ((n_rows > ne01 && (n_rows + 1)*nparts >= nparts_all) || nparts > 65535 || (ne00/QK8_0*sizeof(block_q8_0)) % sizeof(int) != 0) {
         dequantize_block_q8_0_f16_cuda(vx, y, ne00*ne01, stream);
         return;
     }
@@ -304,6 +307,89 @@ static void dequantize_block_q8_0_f16_rows_cuda(const void * vx, half * y, const
     } else {
         const bool need_check = true;
         dequantize_block_q8_0_f16<need_check, true><<<num_blocks, WARP_SIZE, 0, stream>>>(vx, y, ne00, rows, n_rows);
+    }
+}
+
+// sliced rows conversion, see convert.cuh. one warp per entry, grid-stride over the entries of
+// all slices plus one sentinel (row 0) conversion per slice at the end
+template <bool need_check>
+static __global__ void dequantize_block_q8_0_f16_rows_sliced(const void * __restrict__ vx, half * __restrict__ y,
+        const int64_t k, const int64_t ne01, const int32_t * __restrict__ rows,
+        const int64_t n_rows, const int64_t n_slices) {
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL
+    constexpr int nint = CUDA_Q8_0_NE_ALIGN/sizeof(int) + WARP_SIZE;
+
+    const int64_t list_len = n_rows/n_slices;
+    __shared__ int vals[nint];
+
+    for (int64_t e = blockIdx.x; e < n_rows + n_slices; e += gridDim.x) {
+        __syncthreads(); // vals reuse, also reached uniformly on the padding path
+        int64_t i01;
+        if (e < n_rows) {
+            const int32_t local = rows[e];
+            if (local < 0) {
+                continue; // padding
+            }
+            i01 = (e/list_len)*ne01 + local;
+        } else {
+            i01 = (e - n_rows)*ne01; // sentinel row of the slice
+        }
+
+        const int * x0 = ((int *) vx) + i01*(k/QK8_0)*sizeof(block_q8_0)/sizeof(int);
+        half2 * y2 = (half2 *) (y + i01*k);
+
+#pragma unroll
+        for (int ix0 = 0; ix0 < nint; ix0 += WARP_SIZE) {
+            if (need_check && sizeof(int)*(ix0 + threadIdx.x) >= k*sizeof(block_q8_0)/QK8_0) {
+                break;
+            }
+            const int ix = ix0 + threadIdx.x;
+            vals[ix] = x0[ix];
+        }
+
+        __syncthreads();
+
+#pragma unroll
+        for (int iy = 0; iy < CUDA_Q8_0_NE_ALIGN; iy += 2*WARP_SIZE) {
+            if (need_check && iy + 2*threadIdx.x >= k) {
+                break;
+            }
+
+            const half * b0 = ((const half  *) vals) + (sizeof(block_q8_0)/sizeof(half)) * ((iy + 2*threadIdx.x)/QK8_0);
+            const half    d = *b0;
+            struct alignas(2) i8x2 { int8_t x, y; };
+            i8x2 qs;
+            ggml_cuda_memcpy_1<2>(&qs, (const int8_t *) (b0 + 1) + 2*(threadIdx.x % (QK8_0/2)));
+
+            y2[iy/2 + threadIdx.x] = __hmul2(make_half2(qs.x, qs.y), __half2half2(d));
+        }
+    }
+#else
+    GGML_UNUSED_VARS(vx, y, k, ne01, rows, n_rows, n_slices);
+    NO_DEVICE_CODE;
+#endif // __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL
+}
+
+static void dequantize_block_q8_0_f16_rows_sliced_cuda(const void * vx, half * y, const int64_t ne00, const int64_t ne01,
+        const int32_t * rows, const int64_t n_rows, const int64_t n_slices, cudaStream_t stream) {
+    GGML_ASSERT(n_slices > 0 && n_rows % n_slices == 0);
+    if (ne00 > CUDA_Q8_0_NE_ALIGN || (ne00/QK8_0*sizeof(block_q8_0)) % sizeof(int) != 0) {
+        // wide rows keep the per-slice row path
+        const int64_t list_len = n_rows/n_slices;
+        const size_t  x_stride = (size_t) ne01*(ne00/QK8_0)*sizeof(block_q8_0);
+        for (int64_t i = 0; i < n_slices; ++i) {
+            dequantize_block_q8_0_f16_rows_cuda((const char *) vx + i*x_stride, y + i*ne00*ne01,
+                    ne00, ne01, rows + i*list_len, list_len, stream);
+        }
+        return;
+    }
+    // cap the grid: padding entries are one load and a branch in the loop, a block per entry
+    // pays full block scheduling for them. 8192 warps still cover the live rows of a chunk
+    const int64_t n_blocks = std::min<int64_t>(n_rows + n_slices, 8192);
+    if (ne00 % CUDA_Q8_0_NE_ALIGN == 0) {
+        dequantize_block_q8_0_f16_rows_sliced<false><<<n_blocks, WARP_SIZE, 0, stream>>>(vx, y, ne00, ne01, rows, n_rows, n_slices);
+    } else {
+        dequantize_block_q8_0_f16_rows_sliced<true><<<n_blocks, WARP_SIZE, 0, stream>>>(vx, y, ne00, ne01, rows, n_rows, n_slices);
     }
 }
 
@@ -708,6 +794,13 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
 to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type) {
     if (type == GGML_TYPE_Q8_0 && fp16_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
         return dequantize_block_q8_0_f16_rows_cuda;
+    }
+    return nullptr;
+}
+
+to_fp16_rows_sliced_cuda_t ggml_get_to_fp16_rows_sliced_cuda(ggml_type type) {
+    if (type == GGML_TYPE_Q8_0 && fp16_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+        return dequantize_block_q8_0_f16_rows_sliced_cuda;
     }
     return nullptr;
 }
