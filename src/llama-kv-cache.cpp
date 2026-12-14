@@ -129,6 +129,27 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
+    {
+        // indexer split: the pooled half of an indexer row is valid only in one row per pool,
+        // the raw half is read only when a pool forms. keep pooled rows on the device, one per
+        // pool slot, and the raw rows in pinned host memory. unified caches only: pool slots
+        // are numbered across the whole cache
+        const char * env_split = getenv("LLAMA_INDEXER_SPLIT");
+        const bool   want_split = env_split != nullptr && atoi(env_split) != 0;
+        indexer_split = want_split &&
+                        hparams.is_mla() && hparams.indexer_kpool > 0 && hparams.indexer_kpool_row == 2 &&
+                        offload && n_stream == 1 && other == nullptr;
+        if (indexer_split) {
+            // pad rows past the slots take the padded re-pool scatters, at most one ubatch of them
+            indexer_pool_rows = kv_size/hparams.indexer_kpool + 1024;
+            LLAMA_LOG_INFO("%s: indexer split on: raw keys in pinned host memory, %u pooled rows per layer on the device\n",
+                    __func__, indexer_pool_rows);
+        } else if (want_split && hparams.is_mla()) {
+            LLAMA_LOG_WARN("%s: LLAMA_INDEXER_SPLIT set but not usable here (kpool = %u, row = %u, offload = %d, n_stream = %u), keeping the combined indexer cache\n",
+                    __func__, hparams.indexer_kpool, hparams.indexer_kpool_row, (int) offload, n_stream);
+        }
+    }
+
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {
         bool operator()(const ggml_backend_buffer_type_t & lhs, const ggml_backend_buffer_type_t & rhs) const {
@@ -266,7 +287,7 @@ llama_kv_cache::llama_kv_cache(
 
             // the fill op reads the host rows at their host address, so the device must map host memory.
             // a meta device forwards the host buffer type of its simple devices, so do not filter by type
-            if (tiered) {
+            if (tiered || indexer_split) {
                 buft_host = ggml_backend_dev_host_buffer_type(dev);
                 if (buft_host == nullptr) {
                     LLAMA_LOG_WARN("%s: layer %3d: device %s (type %d) has no host buffer type, keeping device KV\n",
@@ -277,6 +298,7 @@ llama_kv_cache::llama_kv_cache(
 
         // is_tiered() reports this per layer, so a layer without host storage never takes the fill path
         const bool layer_tiered = tiered && buft_host != nullptr;
+        const bool layer_split  = indexer_split && buft_host != nullptr;
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
 
@@ -284,7 +306,7 @@ llama_kv_cache::llama_kv_cache(
             tiered_buft_host = buft_host;
         }
 
-        ggml_context * ctx = layer_tiered ? ctx_for_tiered_layer(buft_host) : ctx_for_buft(buft);
+        ggml_context * ctx = (layer_tiered || layer_split) ? ctx_for_tiered_layer(buft_host) : ctx_for_buft(buft);
         if (!ctx) {
             throw std::runtime_error("failed to create ggml context for kv cache");
         }
@@ -292,7 +314,8 @@ llama_kv_cache::llama_kv_cache(
         const bool has_k = true;
         const bool has_v = !is_mla;
 
-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
+        const uint32_t n_embd_k_alloc = layer_split ? n_embd_k_gqa/2 : n_embd_k_gqa;
+        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_alloc, kv_size, n_stream) : nullptr;
         ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
@@ -305,7 +328,22 @@ llama_kv_cache::llama_kv_cache(
         ggml_tensor * cache_age          = nullptr;
         ggml_tensor * cache_clock        = nullptr;
 
-        if (layer_tiered && tiered_cache_rows > 0) {
+        if (layer_split) {
+            // pooled rows on the device, one per pool slot plus pad rows. kept in k_stg so the
+            // scatter/fill placement dep and the pinned-fallback check below apply as for tiered
+            ggml_context * ctx_dev = ctx_for_buft(buft);
+            if (!ctx_dev) {
+                throw std::runtime_error("failed to create ggml context for indexer pooled rows");
+            }
+            k_stg = ggml_new_tensor_2d(ctx_dev, type_k, n_embd_k_gqa/2, indexer_pool_rows);
+            ggml_format_name(k_stg, "cache_%sk_pooled_l%d", name_tag, il);
+            if (tiered_k_stg == nullptr) {
+                tiered_k_stg = k_stg;
+            }
+            if (tiered_buft_host == nullptr) {
+                tiered_buft_host = buft_host;
+            }
+        } else if (layer_tiered && tiered_cache_rows > 0) {
             // one cache per layer: row 0 is the zero sentinel flash attention reads for the
             // negative padding entries, rows 1..cache_rows are the slots, and as many rows
             // again are overflow staging for the distinct cells of one chunk past the slots
@@ -361,7 +399,7 @@ llama_kv_cache::llama_kv_cache(
         std::vector<ggml_tensor *> v_stream;
 
         for (uint32_t s = 0; s < n_stream; ++s) {
-            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
+            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_alloc, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
             v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
         }
 
@@ -429,6 +467,9 @@ llama_kv_cache::llama_kv_cache(
                     l.cache_clock        = nullptr;
                 }
                 tiered_cache_rows = 0;
+                if (indexer_split) {
+                    throw std::runtime_error("indexer split needs pinned host memory for the raw keys");
+                }
                 break;
             }
         }
@@ -1567,6 +1608,38 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
     return layers[ikv].k;
 }
 
+ggml_tensor * llama_kv_cache::get_pooled_storage(int32_t il) const {
+    const int32_t ikv = map_layer_ids.at(il);
+    GGML_ASSERT(indexer_split && layers[ikv].k_stg != nullptr);
+    return layers[ikv].k_stg;
+}
+
+// gather raw indexer rows from pinned host memory into a device staging tensor, then convert:
+// the fill rewrites the list to staging rows, so the get_rows after it follows the copy.
+// identity mode copies the same rows to a second dst, here the staging itself a second time
+ggml_tensor * llama_kv_cache::build_indexer_raw_gather(ggml_context * ctx, ggml_tensor * idxs, int32_t il) const {
+    const int32_t ikv = map_layer_ids.at(il);
+    const auto & layer = layers[ikv];
+    GGML_ASSERT(indexer_split && layer.k_stg != nullptr);
+    GGML_ASSERT(idxs->type == GGML_TYPE_I32 && ggml_is_contiguous(idxs));
+
+    const int64_t n = ggml_nelements(idxs);
+    ggml_tensor * stg = ggml_new_tensor_2d(ctx, layer.k->type, layer.k->ne[0], n + 1);
+    ggml_tensor * list = ggml_cont(ctx, ggml_reshape_1d(ctx, idxs, n));
+
+    ggml_tensor * args[2] = { stg, stg };
+    ggml_tensor * fill = ggml_custom_inplace(ctx, list, args, 2, nullptr, 1,
+            const_cast<char *>("ggml_internal_cache_fill"));
+    const int64_t addr = (intptr_t) layer.k->data;
+    memcpy(&fill->op_params[GGML_INTERNAL_OP_PARAMS],     &addr, sizeof(addr));
+    fill->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 1; // rows are dimension 1
+    memcpy(&fill->op_params[GGML_INTERNAL_OP_PARAMS + 3], &addr, sizeof(addr));
+    fill->op_params[GGML_INTERNAL_OP_PARAMS + 5] = 1; // identity dst rows
+    fill->op_params[GGML_INTERNAL_OP_PARAMS + 6] = (int32_t) n; // one slice
+
+    return ggml_get_rows(ctx, stg, fill);
+}
+
 bool llama_kv_cache::is_tiered(int32_t il) const {
     const auto it = map_layer_ids.find(il);
     return it != map_layer_ids.end() && layers[it->second].k_stg != nullptr;
@@ -1989,6 +2062,19 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
     GGML_ASSERT(ggml_row_size(k_cur->type, n_embd_head) == k_cur->nb[1]);
 
     k_cur = ggml_view_2d(ctx, k_cur, n_embd_gqa, n_tokens, k_cur->nb[2], 0);
+
+    if (indexer_split) {
+        // k_cur packs raw | pooled, only the raw half is stored, in pinned host memory.
+        // the pooled half is written by scatter_pooled when the pool forms
+        GGML_ASSERT(n_embd_gqa == 2*k->ne[0]);
+        k_cur = ggml_view_2d(ctx, k_cur, k->ne[0], n_tokens, k_cur->nb[1], 0);
+        if (k_cur->type != k->type) {
+            k_cur = ggml_cpy(ctx, k_cur, ggml_new_tensor_2d(ctx, k->type, k->ne[0], n_tokens));
+        } else {
+            k_cur = ggml_cont(ctx, k_cur);
+        }
+        return build_tiered_scatter(ctx, k_cur, k_idxs, k, layers[ikv].k_stg);
+    }
 
     if (layers[ikv].k_stg != nullptr) {
         if (k_cur->type != k->type) {
@@ -3102,7 +3188,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
         io.write(&k_type_i, sizeof(k_type_i));
 
         // Write row size of key
-        const uint64_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
+        const uint64_t k_size_row = ggml_row_size(k->type, k->ne[0]); // indexer split stores the raw half only
         io.write(&k_size_row, sizeof(k_size_row));
 
         // Read each range of cells of k_size length and write out
@@ -3432,7 +3518,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         // Read row size of key
         uint64_t k_size_row_ref;
         io.read(&k_size_row_ref, sizeof(k_size_row_ref));
-        const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
+        const size_t k_size_row = ggml_row_size(k->type, k->ne[0]);
         if (k_size_row != k_size_row_ref) {
             LLAMA_LOG_ERROR("%s: mismatched key row size (%zu != %zu, layer %d)\n", __func__, k_size_row, (size_t) k_size_row_ref, il);
             return false;
@@ -3583,7 +3669,7 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
 
         auto * k = layer.k_stream[strm];
 
-        const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
+        const size_t k_size_row = ggml_row_size(k->type, k->ne[0]);
 
         if (is_contiguous) {
             ggml_backend_tensor_memset(k, 0, sinfo.head() * k_size_row, cell_count * k_size_row);

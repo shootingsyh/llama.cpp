@@ -144,10 +144,15 @@ public:
         friend class llama_memory_hybrid_idx_context;
 
         kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd);
+        // indexer split: raw rows gather from host memory through the cache, pooled rows are
+        // the device tensor indexed by pool slot
+        kpool_access(ggml_context * ctx, const llama_kv_cache * mem_idx, int32_t il, ggml_tensor * pooled);
 
         ggml_context * ctx;
         ggml_tensor  * key_gate;
         ggml_tensor  * pooled;
+        const llama_kv_cache * mem_idx = nullptr;
+        int32_t il = -1;
     };
 
     using slot_info_vec_t = llama_kv_cache::slot_info_vec_t;
