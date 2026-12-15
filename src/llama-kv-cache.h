@@ -172,6 +172,14 @@ public:
     // tiered storage (env LLAMA_KV_TIERED): the full K/V of a layer lives in pinned host memory and a
     // fixed-size staging tensor on the device holds the rows of one selection chunk (see build_tiered_fill)
     bool is_tiered(int32_t il) const;
+
+    // indexer split (env LLAMA_INDEXER_SPLIT): raw keys in pinned host memory, pooled keys in a
+    // device tensor with one row per pool slot. k holds the raw half only, k_stg the pooled rows
+    bool is_indexer_split() const { return indexer_split; }
+    uint32_t get_indexer_pool_rows() const { return indexer_pool_rows; }
+    ggml_tensor * get_pooled_storage(int32_t il) const;
+    // gather raw rows listed in idxs (I32, global cells) from host memory, returns F32 rows
+    ggml_tensor * build_indexer_raw_gather(ggml_context * ctx, ggml_tensor * idxs, int32_t il) const;
     uint32_t get_tiered_stg_rows() const { return tiered_stg_rows; }
     // rows of the per-layer device cache of staged rows, 0 for plain staging (env LLAMA_KV_TIERED_CACHE_ROWS)
     uint32_t get_tiered_cache_rows() const { return tiered_cache_rows; }
@@ -330,6 +338,8 @@ private:
 
     // tiered storage: full K/V in pinned host memory, selected rows staged on the device
     bool     tiered            = false;
+    bool     indexer_split     = false;
+    uint32_t indexer_pool_rows = 0; // pooled rows per layer: kv_size/kpool slots + pad rows
     uint32_t tiered_stg_rows   = 0;
     uint32_t tiered_cache_rows = 0;
     uint32_t tiered_cache_gen  = 1;

@@ -929,27 +929,41 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // the raw keys and the persistent pooled slots, see llama_memory_hybrid_idx::mem_idx_stale
     auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il, idx_dim);
 
-    // pool only the blocks this ubatch completes or regroups
-    ggml_tensor * rows = kpool_cache.gather_key_gate(inp_kpool->new_pool_flat);
-    rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, n_new);
+    // pool only the blocks this ubatch completes or regroups. split gathers raw rows into
+    // an F32 staging tensor sized by the list, and the reserve graph lists every pool the
+    // cache can hold, so pool in bounded chunks there: the staging of one chunk is dead
+    // after its scatter, keeping the compute buffer at the chunk size instead of n_new
+    const int64_t n_chunk = kpool_cache.is_split() ? 4096 : n_new;
+    for (int64_t off = 0; off < n_new; off += n_chunk) {
+        const int64_t n_cur = std::min(n_chunk, n_new - off);
+        ggml_tensor * idxs = off == 0 && n_cur == n_new ? inp_kpool->new_pool_flat :
+            ggml_view_1d(ctx0, inp_kpool->new_pool_flat, kpool*n_cur, kpool*off*sizeof(int32_t));
+        ggml_tensor * rep = off == 0 && n_cur == n_new ? inp_kpool->new_pool_rep :
+            ggml_view_1d(ctx0, inp_kpool->new_pool_rep, n_cur, off*sizeof(int64_t));
+        ggml_tensor * pos = off == 0 && n_cur == n_new ? inp_kpool->new_pool_pos :
+            ggml_view_1d(ctx0, inp_kpool->new_pool_pos, 4*n_cur, 4*off*sizeof(int32_t));
 
-    // mean over the members; kpool is small, so summing slices beats a transpose plus sum_rows
-    ggml_tensor * pooled_new = nullptr;
-    for (int64_t i = 0; i < kpool; ++i) {
-        ggml_tensor * slice = ggml_view_2d(ctx0, rows, idx_dim, n_new, rows->nb[2], i*rows->nb[1]);
-        pooled_new = pooled_new ? ggml_add(ctx0, pooled_new, slice) : ggml_cont(ctx0, slice);
+        ggml_tensor * rows = kpool_cache.gather_key_gate(idxs);
+        rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, n_cur);
+
+        // mean over the members; kpool is small, so summing slices beats a transpose plus sum_rows
+        ggml_tensor * pooled_new = nullptr;
+        for (int64_t i = 0; i < kpool; ++i) {
+            ggml_tensor * slice = ggml_view_2d(ctx0, rows, idx_dim, n_cur, rows->nb[2], i*rows->nb[1]);
+            pooled_new = pooled_new ? ggml_add(ctx0, pooled_new, slice) : ggml_cont(ctx0, slice);
+        }
+        pooled_new = ggml_scale(ctx0, pooled_new, 1.0f/(float) kpool);
+        pooled_new = build_norm(pooled_new, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
+
+        pooled_new = ggml_reshape_3d(ctx0, pooled_new, idx_dim, 1, n_cur);
+        pooled_new = build_rope(pooled_new, pos, il);
+        pooled_new = ggml_reshape_2d(ctx0, pooled_new, idx_dim, n_cur);
+        cb(pooled_new, "indexer_pool_k_new", il);
+
+        // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
+        // the older pools come from the rows earlier ubatches wrote
+        ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, rep));
     }
-    pooled_new = ggml_scale(ctx0, pooled_new, 1.0f/(float) kpool);
-    pooled_new = build_norm(pooled_new, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
-
-    pooled_new = ggml_reshape_3d(ctx0, pooled_new, idx_dim, 1, n_new);
-    pooled_new = build_rope(pooled_new, inp_kpool->new_pool_pos, il);
-    pooled_new = ggml_reshape_2d(ctx0, pooled_new, idx_dim, n_new);
-    cb(pooled_new, "indexer_pool_k_new", il);
-
-    // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
-    // the older pools come from the rows earlier ubatches wrote
-    ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);

@@ -589,6 +589,30 @@ static __global__ void cache_fill_rows2(
     }
 }
 
+
+// mode 3 (indexer split raw gather): one dst, q8_0 host rows dequantized straight to F32
+// staging rows 1..n in list order (row 0 zero sentinel, padding entries zeroed), so the
+// caller views the staging instead of a get_rows convert. 128 elems = 4 q8_0 blocks.
+static __global__ void cache_fill_raw_f32(
+        int32_t * fills_ptr, const char * host_ptr, float * dst_ptr, const int n) {
+    int32_t    * GGML_CUDA_RESTRICT fills = fills_ptr;
+    const char * GGML_CUDA_RESTRICT host  = host_ptr;
+    float      * GGML_CUDA_RESTRICT dst   = dst_ptr;
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+    const int k = blockIdx.x;
+    if (k > n) return;
+    const int t = threadIdx.x; // 128 threads, one per element
+    if (k == 0) { dst[t] = 0.0f; return; }
+    const int32_t src_row = fills[k - 1];
+    float * d = dst + (int64_t) k*128;
+    if (src_row < 0) { d[t] = 0.0f; return; }
+    if (t == 0) fills[k - 1] = k;
+    const char * blk = host + (int64_t) src_row*136 + (t/32)*34;
+    const float scale = __half2float(*(const half *) blk);
+    d[t] = scale * (float) (int8_t) blk[2 + t%32];
+}
+
 // ggml_internal_cache_fill: copy rows from host memory to rows of a tensor
 // args: fills I32 [n, 2 or more]: the row of the tensor, then the row of the host memory to copy there, -1 for none
 //       rows  any type, the rows are the slices of dimension dim
@@ -660,6 +684,23 @@ static bool ggml_cuda_internal_cache_fill_supported(const ggml_tensor * op) {
         return true;
     }
 
+    if (mode == 3) {
+        // the op tensor itself is the F32 staging [128, n + 1] (src[0] is its inplace
+        // source), src[1] the host row list. this must precede the generic check below,
+        // which expects src[0] to be the I32 fills list of the other modes and would
+        // reject every mode 3 op (reserve graph included) leaving it without a backend
+        const ggml_tensor * list = op->src[1];
+        if (dim != 1 || list == nullptr || list->type != GGML_TYPE_I32 || !ggml_is_contiguous(list) ||
+                op->type != GGML_TYPE_F32 || op->ne[0] != 128 || !ggml_is_contiguous(op) ||
+                op->ne[1] != ggml_nelements(list) + 1) {
+            fprintf(stderr, "ggml_internal_cache_fill: bad mode3 shapes dim %d op ne = [%lld, %lld] list ne = %lld\n",
+                    dim, (long long) op->ne[0], (long long) op->ne[1],
+                    list ? (long long) ggml_nelements(list) : -1);
+            return false;
+        }
+        const char * host = ggml_cuda_internal_cache_fill_host(op);
+        return host == nullptr || tiered_host_ptr_ok(host);
+    }
     if (fills == nullptr || fills->type != GGML_TYPE_I32 || !ggml_is_contiguous(fills) || fills->ne[1] < (ident ? 1 : 2) ||
             rows == nullptr || dim < 0 || dim >= GGML_MAX_DIMS || !ggml_is_contiguous(rows)) {
         fprintf(stderr, "ggml_internal_cache_fill: bad shapes ident %d dim %d fills ne = [%lld, %lld] cont %d rows cont %d\n",
@@ -850,6 +891,13 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
     // identity fills (tiered KV) always run on the main stream: flash attention reads the
     // staging right after, so a side stream overlaps nothing and only adds an event join per
     // layer, and a side stream launch during CUDA graph capture is not captured at all
+    if (mode == 3) {
+        const int n_list = (int) ggml_nelements(dst->src[1]);
+        ggml_cuda_kernel_launch(cache_fill_raw_f32,
+            ggml_cuda_kernel_launch_params(dim3(n_list + 1), dim3(128), 0, ctx.stream()),
+            (int32_t *) dst->src[1]->data, host, (float *) dst->data, n_list);
+        return;
+    }
     const bool main_stream = ident;
 
     cudaStream_t side = ctx.stream();
@@ -1017,12 +1065,54 @@ static __global__ void cache_scatter_rows(
     }
 }
 
+// quantizing scatter for the indexer split raw write: F32 rows of 128, quantized to
+// q8_0 host rows in the same launch, replacing a ggml_cpy quantize + scatter pair.
+// the math is quantize_f32_q8_0_block from cpy-utils.cuh, one warp per row and one
+// lane per element of a 32-wide block: amax over the block, d = amax/127 stored as
+// half, qs = roundf(x/d). warp max is exact, so the bytes match the cpy path
+static __global__ void cache_scatter_quant_q8_0(
+        const float * src_ptr, const int64_t * idxs_ptr, char * host_ptr,
+        const int n, const int64_t src_stride) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+
+    const int lane   = threadIdx.x % 32;
+    const int warp   = (blockIdx.x*blockDim.x + threadIdx.x)/32;
+    const int n_warp = gridDim.x*blockDim.x/32;
+
+    for (int k = warp; k < n; k += n_warp) {
+        const float * s = (const float *) ((const char *) src_ptr + k*src_stride);
+        block_q8_0  * d = (block_q8_0 *) (host_ptr + idxs_ptr[k]*(int64_t) (4*sizeof(block_q8_0)));
+
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const float v = s[b*QK8_0 + lane];
+            float amax = fabsf(v);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, off));
+            }
+            const float dd = amax / ((1 << 7) - 1);
+            const float id = dd ? 1.0f/dd : 0.0f;
+            if (lane == 0) {
+                d[b].d = dd;
+            }
+            d[b].qs[lane] = (int8_t) roundf(v*id);
+        }
+    }
+}
+
 static bool ggml_cuda_internal_cache_scatter_supported(const ggml_tensor * op) {
     const ggml_tensor * rows = op->src[0];
     const ggml_tensor * idxs = op->src[1];
     const bool          pair = op->op_params[GGML_INTERNAL_OP_PARAMS + 4] != 0;
     const ggml_tensor * rows1 = pair ? op->src[2] : nullptr;
     const int32_t       cache_rows = op->op_params[GGML_INTERNAL_OP_PARAMS + 5];
+    const bool          quant = op->op_params[GGML_INTERNAL_OP_PARAMS + 6] != 0;
+    if (quant && (pair || cache_rows > 0 || rows == nullptr || rows->type != GGML_TYPE_F32 || rows->ne[0] != 128)) {
+        fprintf(stderr, "ggml_internal_cache_scatter: bad quant shapes\n");
+        return false;
+    }
     if (cache_rows > 0) {
         const int base = pair ? 3 : 2;
         const ggml_tensor * slot_of_cell = op->src[base + 1];
@@ -1117,12 +1207,17 @@ static void ggml_cuda_internal_cache_scatter(ggml_backend_cuda_context & ctx, gg
                 cache1 = nullptr;
             }
         }
+        if (dst->op_params[GGML_INTERNAL_OP_PARAMS + 6] != 0) {
+            ggml_cuda_kernel_launch(cache_scatter_quant_q8_0, launch_params,
+                (const float *) rows->data, (const int64_t *) idxs->data, host, n, (int64_t) rows->nb[1]);
+        } else {
         ggml_cuda_kernel_launch(cache_scatter_rows, launch_params,
             (const char *) rows->data, (const int64_t *) idxs->data, host,
             rows1 ? (const char *) rows1->data : nullptr, host1, n,
             (int64_t) ggml_row_size(rows->type, rows->ne[0]), (int64_t) rows->nb[1],
             rows1 ? (int64_t) rows1->nb[1] : 0,
             slot_of_cell, clock, cache0, cache1, cache_rows);
+        }
     }
 
     if (ev_start != nullptr) {
