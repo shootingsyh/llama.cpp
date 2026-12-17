@@ -1908,11 +1908,16 @@ ggml_tensor * llama_kv_cache::build_tiered_fill(ggml_context * ctx, ggml_tensor 
 
         // the fill copies the misses into the cache rows the resolve picked, in place on
         // the row list so that attention, which reads the list, follows the copy
-        ggml_tensor * fargs[4] = { misses,
+        // with the temporary staging the claimed slot rows are also written to the layer
+        // cache: the resolve publishes them in slot_of_cell, so a later chunk copying the
+        // layer slots into the temp pair must find the claimed row there
+        ggml_tensor * fargs[6] = { misses,
                 temp != nullptr ? temp->k : layer.k_stg,
                 temp != nullptr ? temp->v : layer.v_stg,
-                layer.cache_clock };
-        ggml_tensor * fill = ggml_custom_inplace(ctx, rows, fargs, 4, nullptr, 1,
+                layer.cache_clock,
+                temp != nullptr ? layer.k_stg : nullptr,
+                temp != nullptr ? layer.v_stg : nullptr };
+        ggml_tensor * fill = ggml_custom_inplace(ctx, rows, fargs, 6, nullptr, 1,
                 const_cast<char *>("ggml_internal_cache_fill"));
         const int64_t addr_k = (intptr_t) layer.k->data;
         const int64_t addr_v = (intptr_t) layer.v->data;
@@ -1920,6 +1925,7 @@ ggml_tensor * llama_kv_cache::build_tiered_fill(ggml_context * ctx, ggml_tensor 
         fill->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 1; // the cache rows are dimension 1
         memcpy(&fill->op_params[GGML_INTERNAL_OP_PARAMS + 3], &addr_v, sizeof(addr_v));
         fill->op_params[GGML_INTERNAL_OP_PARAMS + 5] = 2; // miss pairs in src[1], count in the clock
+        fill->op_params[GGML_INTERNAL_OP_PARAMS + 6] = temp != nullptr ? (int32_t) tiered_cache_rows : 0;
 
         return ggml_view_2d(ctx, fill, n_res, n_group, n_res*sizeof(int32_t), 0);
     }

@@ -714,7 +714,8 @@ static void cache_join_fills(ggml_backend_cuda_context & ctx) {
 static __global__ void tiered_cache_fill_misses(
         const int32_t * misses_ptr, const int32_t * clock_ptr,
         const char * host0_ptr, char * dst0_ptr, const char * host1_ptr, char * dst1_ptr,
-        const int n, const int64_t row_size);
+        const int n, const int64_t row_size,
+        char * dst2_ptr = nullptr, char * dst3_ptr = nullptr, const int cache_rows = 0);
 
 static bool tiered_fill_env(const char * name) {
     const char * v = getenv(name);
@@ -828,7 +829,10 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
             (const int32_t *) dst->src[1]->data, (const int32_t *) dst->src[4]->data,
             host, (char *) dst->src[2]->data,
             (const char *) (intptr_t) addr_v, (char *) dst->src[3]->data,
-            n, (int64_t) dst->src[2]->nb[dim]);
+            n, (int64_t) dst->src[2]->nb[dim],
+            dst->src[5] != nullptr ? (char *) dst->src[5]->data : nullptr,
+            dst->src[6] != nullptr ? (char *) dst->src[6]->data : nullptr,
+            dst->op_params[GGML_INTERNAL_OP_PARAMS + 6]);
         return;
     }
     // identity fills (tiered KV) always run on the main stream: flash attention reads the
@@ -1634,12 +1638,15 @@ static void ggml_cuda_internal_cache_resolve(ggml_backend_cuda_context & ctx, gg
 static __global__ void tiered_cache_fill_misses(
         const int32_t * misses_ptr, const int32_t * clock_ptr,
         const char * host0_ptr, char * dst0_ptr, const char * host1_ptr, char * dst1_ptr,
-        const int n, const int64_t row_size) {
+        const int n, const int64_t row_size,
+        char * dst2_ptr, char * dst3_ptr, const int cache_rows) {
     const int32_t * GGML_CUDA_RESTRICT misses = misses_ptr;
     const char    * GGML_CUDA_RESTRICT host0  = host0_ptr;
     char          * GGML_CUDA_RESTRICT dst0   = dst0_ptr;
     const char    * GGML_CUDA_RESTRICT host1  = host1_ptr;
     char          * GGML_CUDA_RESTRICT dst1   = dst1_ptr;
+    char          * GGML_CUDA_RESTRICT dst2   = dst2_ptr;
+    char          * GGML_CUDA_RESTRICT dst3   = dst3_ptr;
 
     ggml_cuda_pdl_lc();
     ggml_cuda_pdl_sync();
@@ -1654,6 +1661,11 @@ static __global__ void tiered_cache_fill_misses(
         char       * d0 = dst0  + misses[k]*row_size;
         const char * s1 = host1 + misses[n + k]*row_size;
         char       * d1 = dst1  + misses[k]*row_size;
+        // temporary staging: a claimed slot row also lands in the layer cache (dst2/dst3),
+        // the resolve already published the slot in slot_of_cell, so the next chunk copy
+        // of the layer slots must carry this row, not the evicted occupant
+        char       * d2 = dst2 != nullptr && misses[k] <= cache_rows ? dst2 + misses[k]*row_size : nullptr;
+        char       * d3 = dst3 != nullptr && misses[k] <= cache_rows ? dst3 + misses[k]*row_size : nullptr;
 
         int64_t n_vec = 0;
         if ((((uintptr_t) s0 | (uintptr_t) d0 | (uintptr_t) s1 | (uintptr_t) d1) & 15) == 0) {
@@ -1661,6 +1673,8 @@ static __global__ void tiered_cache_fill_misses(
             int4       * d04 = (int4 *) d0;
             const int4 * s14 = (const int4 *) s1;
             int4       * d14 = (int4 *) d1;
+            int4       * d24 = (int4 *) d2;
+            int4       * d34 = (int4 *) d3;
             n_vec = row_size/16;
             int4 a[8];
             int4 b[8];
@@ -1673,15 +1687,33 @@ static __global__ void tiered_cache_fill_misses(
             for (int64_t i = lane; i < n_vec && m < 8; i += 32, ++m) {
                 d04[i] = a[m];
                 d14[i] = b[m];
+                if (d24 != nullptr) {
+                    d24[i] = a[m];
+                }
+                if (d34 != nullptr) {
+                    d34[i] = b[m];
+                }
             }
             for (int64_t i = lane + 8*32; i < n_vec; i += 32) {
                 d04[i] = s04[i];
                 d14[i] = s14[i];
+                if (d24 != nullptr) {
+                    d24[i] = s04[i];
+                }
+                if (d34 != nullptr) {
+                    d34[i] = s14[i];
+                }
             }
         }
         for (int64_t i = 16*n_vec + lane; i < row_size; i += 32) {
             d0[i] = s0[i];
             d1[i] = s1[i];
+            if (d2 != nullptr) {
+                d2[i] = s0[i];
+            }
+            if (d3 != nullptr) {
+                d3[i] = s1[i];
+            }
         }
     }
 }
