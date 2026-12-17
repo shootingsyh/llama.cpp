@@ -217,6 +217,12 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_qsa_topk_probe = {
+    /*.op               =*/ LLM_FUSED_OP_QSA_TOPK,
+    /*.name             =*/ "fused QSA indexer top-k",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
 static const llm_fused_op_probe llm_fused_op_conv_2d_dw_probe = {
     /*.op               =*/ LLM_FUSED_OP_CONV_2D_DW,
     /*.name             =*/ "direct depthwise conv",
@@ -393,6 +399,12 @@ llama_context::llama_context(
     // only the indexer models build this mask, skip the probe for the others
     cparams.fused_top_k_mask = true;
     cparams.auto_ftkm        = hparams.indexer_top_k > 0;
+
+    cparams.fused_qsa_topk = getenv("LLAMA_QSA_TOPK_DISABLE") == nullptr;
+    cparams.auto_fqsa      = cparams.fused_qsa_topk && hparams.indexer_kpool > 0;
+    if (!cparams.fused_qsa_topk) {
+        LLAMA_LOG_INFO("%s: LLAMA_QSA_TOPK_DISABLE set, disabling fused QSA indexer top-k\n", __func__);
+    }
 
     // only the PLE conv uses it, skip the probe for the other models
     cparams.fused_conv_2d_dw = true;
@@ -803,6 +815,12 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         LLAMA_LOG_INFO("%s: resolving fused top-k mask support:\n", func);
         resolve(llm_fused_op_top_k_mask_probe, cparams.fused_top_k_mask);
         cparams.auto_ftkm = false;
+    }
+
+    if (cparams.auto_fqsa) {
+        LLAMA_LOG_INFO("%s: resolving fused QSA indexer top-k support:\n", func);
+        resolve(llm_fused_op_qsa_topk_probe, cparams.fused_qsa_topk);
+        cparams.auto_fqsa = false;
     }
 
     if (cparams.auto_fcdw) {

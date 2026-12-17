@@ -912,6 +912,24 @@ static ggml_tensor * qsa_top_k_rows(
     return res;
 }
 
+
+// indexer scoring fused with partial top-k, internal op "ggml_internal_qsa_topk"
+// q [128, 4, n_tokens], pooled [128, 1, n_pool], pool_range [2, n_tokens]
+// returns F32 [2*n_seg*512, n_tokens]: per segment its top 512 scores, then their pool indexes
+static ggml_tensor * qsa_fused_topk(
+        ggml_context * ctx,
+         ggml_tensor * q,
+         ggml_tensor * pooled,
+         ggml_tensor * pool_range,
+             int64_t   n_seg,
+             int64_t   seg_len) {
+    ggml_tensor * args[] = { q, pooled, pool_range };
+    ggml_tensor * res = ggml_custom_4d(ctx, GGML_TYPE_F32, 2*n_seg*512, q->ne[2], 1, 1, args, 3,
+            nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_qsa_topk"));
+    res->op_params[GGML_INTERNAL_OP_PARAMS] = (int32_t) seg_len;
+    return res;
+}
+
 // QSA attends to the top blocks of compress_ratio cells plus the incomplete tail, like the glm5-next k-pool indexer
 // a block is scored by one pooled key: the mean of its raw indexer keys, normed and rotated to its first member
 // returns the selection mask over the n_kv cells, or with row lists (inp_kpool->n_group > 0) the mask of each row
@@ -1023,7 +1041,30 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         ggml_tensor * cand_score = nullptr; // [n_cand, n_tokens]
         ggml_tensor * cand_idx   = nullptr; // [n_cand, n_tokens] global pool index per candidate
 
-        for (int64_t off = 0; off < n_pool; off += kpool_score_chunk) {
+        if (cparams.fused_qsa_topk && idx_dim == 128 && n_idx_h == 4 && n_top_pool == 512 && n_pool > 2*kpool_score_chunk) {
+            // wide caches only: at two chunks the mask chain is cheaper than the merge below.
+            // one fused scoring + partial top-k pass over segments of pools: no mask or
+            // score tensor, the candidates merge below like the chunked ones. more segments
+            // for few tokens, so decode keeps the device busy.
+            ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
+            pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
+            cb(pooled, "indexer_k", il);
+
+            const int64_t token_blocks = (n_tokens + 7)/8;
+            int64_t n_seg = std::clamp<int64_t>(256/token_blocks, 1, 64);
+            n_seg = std::min(n_seg, std::max<int64_t>(1, n_pool/1024));
+            const int64_t seg_len = (n_pool + n_seg - 1)/n_seg;
+            n_seg = (n_pool + seg_len - 1)/seg_len;
+            const int64_t n_cand = n_seg*512;
+
+            ggml_tensor * cand = qsa_fused_topk(ctx0, q, pooled, inp_kpool->pool_range, n_seg, seg_len);
+            res->add_fused_node({LLM_FUSED_OP_QSA_TOPK, cand, il});
+            cb(cand, "indexer_cand", il);
+
+            cand_score = ggml_cont(ctx0, ggml_view_2d(ctx0, cand, n_cand, n_tokens, cand->nb[1], 0));
+            // indexes stay F32 in the packed tensor, cast after the merge picks 512 of them
+            cand_idx   = ggml_view_3d(ctx0, cand, 1, n_cand, n_tokens, sizeof(float), cand->nb[1], n_cand*sizeof(float));
+        } else for (int64_t off = 0; off < n_pool; off += kpool_score_chunk) {
             const int64_t len = std::min<int64_t>(kpool_score_chunk, n_pool - off);
 
             ggml_tensor * cells  = ggml_view_1d(ctx0, inp_kpool->pool_cells, len, off*sizeof(int32_t));
@@ -1060,8 +1101,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
 
         ggml_tensor * top_cand = ggml_top_k(ctx0, cand_score, n_top_pool);
         top_score = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, cand_score, 1, cand_score->ne[0], n_tokens), top_cand);
-        top_k_raw = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, cand_idx, 1, cand_idx->ne[0], n_tokens), top_cand);
+        top_k_raw = ggml_get_rows(ctx0, cand_idx->ne[0] == 1 ? cand_idx :
+                ggml_reshape_3d(ctx0, cand_idx, 1, cand_idx->ne[0], n_tokens), top_cand);
         top_k_raw = ggml_reshape_2d(ctx0, top_k_raw, n_top_pool, n_tokens);
+        if (top_k_raw->type == GGML_TYPE_F32) {
+            top_k_raw = ggml_cast(ctx0, top_k_raw, GGML_TYPE_I32);
+        }
 
         // a visible score is a rectified sum >= 0, an invisible one is -inf: fold liveness into top_k
         ggml_tensor * live = ggml_clamp(ctx0, ggml_scale_bias(ctx0, ggml_reshape_2d(ctx0, top_score, n_top_pool, n_tokens), 1.0f, 1.0f), 0.0f, 1.0f);

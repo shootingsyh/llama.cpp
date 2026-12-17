@@ -1,5 +1,7 @@
 #include "internal-ops.cuh"
 #include "top-k-mask.cuh"
+#include "convert.cuh"
+#include "fattn-common.cuh"
 
 #include <algorithm>
 #include <cstdio>
@@ -1788,6 +1790,265 @@ bool ggml_cuda_internal_async_reads(const ggml_backend_cuda_context & ctx, const
 #endif
 }
 
+// qwen4exp QSA indexer scoring fused with partial top-k, see qsa_fused_topk in qwen4exp.cpp
+// q F32 [128, 4, n_tokens], pooled [128, 1, n_pool] (type K), pool_range F32 [2, n_tokens]
+// dst F32 [2*n_seg*512, n_tokens]: per segment its top 512 scores, then their pool indexes as floats
+// one block scores a segment of pools for 8 tokens, a warp owns one token and keeps the top 512
+// in registers, 16 per lane. invisible pools score -inf, from pool_range, no mask tensor.
+// ties at the cut resolve by arrival order, not by pool index.
+
+template <ggml_type TYPE_K>
+static __device__ __forceinline__ void qsa_topk_tile(
+        const float * Q, const char * K, int start, int n_pool, int n_tokens, int token_block,
+        float p0, float p1, bool stage_q,
+        size_t nbq1, size_t nbq2, size_t nbk2,
+        half2 (*k_shared)[65], float2 (*q_shared)[8][64],
+        float * score, int * idx) {
+    constexpr float scale = 0.08838834764831845f; // 1/sqrt(128), the head weight of every head
+    const int lane = threadIdx.x;
+    const int tl   = threadIdx.y;
+    const int tid  = tl*32 + lane;
+
+    // stage the key tile, rows past n_pool are zero
+#pragma unroll
+    for (int i = tid; i < 64*32; i += 256) {
+        const int r  = i/32;
+        const int c4 = i%32;
+        half2 lo = make_half2(0.0f, 0.0f);
+        half2 hi = lo;
+        if (start + r < n_pool) {
+            const char * k_row = K + (size_t) (start + r)*nbk2;
+            if constexpr (TYPE_K == GGML_TYPE_F16) {
+                lo = ((const half2 *) k_row)[2*c4 + 0];
+                hi = ((const half2 *) k_row)[2*c4 + 1];
+            } else {
+                float4 v;
+                if constexpr (TYPE_K == GGML_TYPE_F32) {
+                    v = ((const float4 *) k_row)[c4];
+                } else {
+                    constexpr dequantize_V_t dequantize_k = get_dequantize_V<TYPE_K, float, 4>();
+                    dequantize_k(k_row, &v, c4*4);
+                }
+                lo = make_half2(v.x, v.y);
+                hi = make_half2(v.z, v.w);
+            }
+        }
+        k_shared[r][2*c4 + 0] = lo;
+        k_shared[r][2*c4 + 1] = hi;
+    }
+
+    if (stage_q) {
+        // stage the queries of every head, tokens past n_tokens are zero
+#pragma unroll
+        for (int i = tid; i < 4*8*32; i += 256) {
+            const int h  = i/(8*32);
+            const int t  = i/32%8;
+            const int c4 = i%32;
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const int tok = token_block + t;
+            if (tok < n_tokens) {
+                v = *(const float4 *) ((const char *) Q + h*nbq1 + (size_t) tok*nbq2 + c4*sizeof(float4));
+            }
+            q_shared[h][t][2*c4 + 0] = make_float2(v.x, v.y);
+            q_shared[h][t][2*c4 + 1] = make_float2(v.z, v.w);
+        }
+    }
+    __syncthreads();
+
+    float qk[4][2] = { { 0.0f, 0.0f }, { 0.0f, 0.0f }, { 0.0f, 0.0f }, { 0.0f, 0.0f } };
+#pragma unroll 8
+    for (int c = 0; c < 64; ++c) {
+        const float2 k0 = __half22float2(k_shared[lane][c]);
+        const float2 k1 = __half22float2(k_shared[lane + 32][c]);
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const float2 qv = q_shared[h][tl][c];
+            qk[h][0] = fmaf(k0.x, qv.x, qk[h][0]);
+            qk[h][0] = fmaf(k0.y, qv.y, qk[h][0]);
+            qk[h][1] = fmaf(k1.x, qv.x, qk[h][1]);
+            qk[h][1] = fmaf(k1.y, qv.y, qk[h][1]);
+        }
+    }
+    __syncthreads();
+
+    score[0] = 0.0f;
+    score[1] = 0.0f;
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        score[0] += fmaxf(qk[h][0], 0.0f)*scale;
+        score[1] += fmaxf(qk[h][1], 0.0f)*scale;
+    }
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int g = start + lane + j*32;
+        idx[j] = min(g, n_pool - 1);
+        if (g >= n_pool || (float) g < p0 || (float) g >= p1) {
+            score[j] = -INFINITY;
+        }
+    }
+}
+
+template <ggml_type TYPE_K>
+static __global__ void qsa_topk_kernel(
+        const float * Q, const char * K, const float * R, float * dst,
+        int n_pool, int n_tokens, int seg_len,
+        size_t nbq1, size_t nbq2, size_t nbk2, size_t nbr1, size_t nbd1) {
+    constexpr int TOKENS = 8;
+    constexpr int KEYS   = 64; // pools per tile, 2 per lane
+
+    const int lane  = threadIdx.x;
+    const int tl    = threadIdx.y;
+    const int token = blockIdx.x*TOKENS + tl;
+    const int seg0  = blockIdx.y*seg_len;
+    const int seg1  = min(seg0 + seg_len, n_pool);
+
+    __shared__ half2  k_shared[KEYS][65];
+    __shared__ float2 q_shared[4][TOKENS][64];
+
+    const float p0 = token < n_tokens ? R[token*nbr1/sizeof(float)] : 0.0f;
+    const float p1 = token < n_tokens ? R[token*nbr1/sizeof(float) + 1] : 0.0f;
+
+    float top_s[16];
+    int   top_i[16];
+    float score[2];
+    int   idx[2];
+
+    // fill the 512 slots with the first 512 pools of the segment
+#pragma unroll
+    for (int tile = 0; tile < 8; ++tile) {
+        qsa_topk_tile<TYPE_K>(Q, K, seg0 + tile*KEYS, n_pool, n_tokens, blockIdx.x*TOKENS,
+                p0, p1, tile == 0, nbq1, nbq2, nbk2, k_shared, q_shared, score, idx);
+        top_s[2*tile]     = score[0];
+        top_i[2*tile]     = idx[0];
+        top_s[2*tile + 1] = score[1];
+        top_i[2*tile + 1] = idx[1];
+    }
+
+    float lane_min = top_s[0];
+    int   lane_slot = 0;
+#pragma unroll
+    for (int r = 1; r < 16; ++r) {
+        if (top_s[r] < lane_min) {
+            lane_min = top_s[r];
+            lane_slot = r;
+        }
+    }
+    float thr = lane_min;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        thr = fminf(thr, __shfl_xor_sync(0xffffffff, thr, o));
+    }
+
+    for (int start = seg0 + 8*KEYS; start < seg1; start += KEYS) {
+        qsa_topk_tile<TYPE_K>(Q, K, start, n_pool, n_tokens, blockIdx.x*TOKENS,
+                p0, p1, false, nbq1, nbq2, nbk2, k_shared, q_shared, score, idx);
+
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            unsigned mask = __ballot_sync(0xffffffff, score[j] > thr);
+            while (mask != 0) {
+                const int src = __ffs(mask) - 1;
+                mask &= mask - 1;
+                const float cs = __shfl_sync(0xffffffff, score[j], src);
+                const int   ci = __shfl_sync(0xffffffff, idx[j], src);
+
+                // the lane holding the smallest kept score gives up its slot
+                const uint32_t bits = __float_as_uint(lane_min);
+                uint64_t key = ((uint64_t) (bits ^ ((bits >> 31) ? 0xffffffffu : 0x80000000u)) << 5) | (uint32_t) lane;
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {
+                    key = min(key, __shfl_xor_sync(0xffffffff, key, o));
+                }
+                if (lane == (int) (key & 31)) {
+#pragma unroll
+                    for (int r = 0; r < 16; ++r) {
+                        if (r == lane_slot) {
+                            top_s[r] = cs;
+                            top_i[r] = ci;
+                        }
+                    }
+                    lane_min = top_s[0];
+                    lane_slot = 0;
+#pragma unroll
+                    for (int r = 1; r < 16; ++r) {
+                        if (top_s[r] < lane_min) {
+                            lane_min = top_s[r];
+                            lane_slot = r;
+                        }
+                    }
+                }
+            }
+        }
+        // a stale thr only admits extra candidates, each still replaces the smallest kept
+        thr = lane_min;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            thr = fminf(thr, __shfl_xor_sync(0xffffffff, thr, o));
+        }
+    }
+
+    if (token >= n_tokens) {
+        return;
+    }
+    float * out = dst + (size_t) token*nbd1/sizeof(float) + blockIdx.y*512 + lane*16;
+    const int64_t n_cand = nbd1/sizeof(float)/2;
+#pragma unroll
+    for (int r = 0; r < 16; ++r) {
+        out[r] = top_s[r];
+        out[n_cand + r] = (float) top_i[r];
+    }
+}
+
+static bool ggml_cuda_internal_qsa_topk_supported(const ggml_tensor * op) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED(op);
+    return false;
+#else
+    const ggml_tensor * q = op->src[0];
+    const ggml_tensor * k = op->src[1];
+    const ggml_tensor * r = op->src[2];
+    return q != nullptr && k != nullptr && r != nullptr && op->type == GGML_TYPE_F32 &&
+        q->type == GGML_TYPE_F32 && q->ne[0] == 128 && q->ne[1] == 4 &&
+        k->ne[0] == 128 && k->ne[1] == 1 &&
+        (k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_F16 ||
+         k->type == GGML_TYPE_F32  || k->type == GGML_TYPE_BF16) &&
+        r->type == GGML_TYPE_F32 && r->ne[0] == 2 && r->ne[1] == q->ne[2] &&
+        op->ne[1] == q->ne[2] && op->ne[0] % 1024 == 0;
+#endif
+}
+
+static void ggml_cuda_internal_qsa_topk(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * k = dst->src[1];
+    const ggml_tensor * r = dst->src[2];
+
+    const int n_pool   = (int) k->ne[2];
+    const int n_tokens = (int) q->ne[2];
+    const int n_seg    = (int) (dst->ne[0]/1024);
+    const int seg_len  = dst->op_params[GGML_INTERNAL_OP_PARAMS];
+
+    dim3 grid((n_tokens + 7)/8, n_seg); // token blocks first: concurrent blocks share one segment of keys
+    dim3 block(32, 8);
+
+    const float * Q = (const float *) q->data;
+    const char  * K = (const char *)  k->data;
+    const float * R = (const float *) r->data;
+    float * out = (float *) dst->data;
+
+#define QSA_TOPK_CASE(type_K) \
+    if (k->type == (type_K)) { \
+        qsa_topk_kernel<type_K><<<grid, block, 0, ctx.stream()>>>( \
+            Q, K, R, out, n_pool, n_tokens, seg_len, \
+            q->nb[1], q->nb[2], k->nb[2], r->nb[1], dst->nb[1]); \
+    } else
+    QSA_TOPK_CASE(GGML_TYPE_Q8_0)
+    QSA_TOPK_CASE(GGML_TYPE_F16)
+    QSA_TOPK_CASE(GGML_TYPE_F32)
+    QSA_TOPK_CASE(GGML_TYPE_BF16)
+    GGML_ABORT("fatal error");
+#undef QSA_TOPK_CASE
+}
+
 // see ggml_compute_forward_top_k_rows: top_k, score, blocks, extra -> cell lists (I32) or their masks (F16, F32)
 static bool ggml_cuda_internal_top_k_rows_supported(const ggml_tensor * op) {
     return op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_I32 &&
@@ -1802,6 +2063,7 @@ struct ggml_cuda_internal_op {
 
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
+    { "ggml_internal_qsa_topk",     ggml_cuda_internal_qsa_topk_supported,     ggml_cuda_internal_qsa_topk     },
     { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
