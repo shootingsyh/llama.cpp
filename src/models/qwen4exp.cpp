@@ -1255,17 +1255,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             // the lists into one instead made every query iterate the other groups' lists as
             // mask padding (4 groups joined: prefill 1600 vs 4330 tok/s), and one group per
             // chunk serializes 64 small attentions per prompt ubatch (prefill 1294 tok/s)
-            // with the staging cache the rows live in the layer cache, not in chunk slices:
-            // keep the 4-group chunk the staging shape was tuned at
-            int64_t chunk_max = mctx_cur->get_tiered_cache_rows() > 0 ? 4 :
+            // with the staging cache the rows live in the layer cache, not in chunk slices.
+            // grouped (prefill) chunks stage into the temporary staging pair with a large
+            // overflow area, so 16 groups fit without reading the sentinel; decode lists
+            // (n_group == 1) and chunks of at most 4 groups keep the layer cache directly
+            int64_t chunk_max = mctx_cur->get_tiered_cache_rows() > 0 ? 16 :
                 std::max<int64_t>(1, mctx_cur->get_tiered_stg_rows()/(n_res + 1));
-            // diagnostic: LLAMA_KV_TIERED_CHUNK_GROUPS=N caps the groups per chunk
+            // diagnostic: LLAMA_KV_TIERED_CHUNK_GROUPS=N sets the groups per chunk exactly
             if (const char * env_chunk = getenv("LLAMA_KV_TIERED_CHUNK_GROUPS")) {
                 const int64_t want = atoll(env_chunk);
                 if (want > 0) {
-                    chunk_max = std::min(chunk_max, want);
+                    chunk_max = want;
                 }
             }
+            const bool use_temp = mctx_cur->get_tiered_cache_rows() > 0 &&
+                    mctx_cur->get_tiered_ovf_rows() > 0 && n_group > 1 && chunk_max > 4;
 
             for (int64_t g0 = 0; g0 < n_groups; g0 += chunk_max) {
                 const int64_t n_chunk = std::min(chunk_max, n_groups - g0);
@@ -1280,12 +1284,33 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
                 // per layer and prompt ubatch
                 ggml_tensor * rows_chunk = ggml_cont(ctx0, ggml_view_2d(ctx0, sel_rows, n_res, n_chunk,
                         sel_rows->nb[1], g0*sel_rows->nb[1]));
+                // temporary staging for this chunk: copy the layer slots into the shared
+                // temporary pair with its large overflow area, the fill writes there
+                // instead of the layer cache. expand the copies first, in graph order
+                // after the cache writes of this layer and the previous attention
+                llama_kv_cache::tiered_temp temp;
+                if (use_temp) {
+                    temp = mctx_cur->build_tiered_temp(ctx0, il);
+                    ggml_build_forward_expand(gf, temp.copy_k);
+                    ggml_build_forward_expand(gf, temp.copy_v);
+                    cb(temp.k, "tiered_k_temp", il);
+                }
+
                 // the fill reads host memory the graph does not track: depend on the cache writes
                 // of this layer and on the previous chunk/layer attention, which read the shared
                 // staging this fill overwrites. without these edges nothing orders the fill
-                // against either, on concurrent streams or in a captured graph
-                ggml_tensor * deps[]     = { cpy_k_node, tiered_prev_out };
-                ggml_tensor * kv_rows    = mctx_cur->build_tiered_fill(ctx0, rows_chunk, il, deps, tiered_prev_out ? 2 : 1);
+                // against either, on concurrent streams or in a captured graph. with the
+                // temporary staging the fill overwrites only the shared temp pair, so depend
+                // on the slot copies instead. the copies are expanded after the cache
+                // writes and the previous attention above, in graph order on the same
+                // stream, which is what orders the temp reuse across chunks and layers
+                ggml_tensor * deps[2]    = { cpy_k_node, tiered_prev_out };
+                if (use_temp) {
+                    deps[0] = temp.copy_k;
+                    deps[1] = temp.copy_v;
+                }
+                ggml_tensor * kv_rows    = mctx_cur->build_tiered_fill(ctx0, rows_chunk, il, deps,
+                        use_temp || tiered_prev_out ? 2 : 1, use_temp ? &temp : nullptr);
                 cb(kv_rows, "tiered_kv_rows", il);
 
                 // expand in order: the fill must follow cpy_k/cpy_v (the tail rows are new) and the
@@ -1295,8 +1320,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
                 ggml_tensor * q_chunk = ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], n_group*n_chunk,
                         q->nb[1], q->nb[2], g0*n_group*q->nb[2]);
 
-                ggml_tensor * k_chunk = mctx_cur->get_k_tiered(ctx0, il, n_res, n_chunk);
-                ggml_tensor * v_chunk = mctx_cur->get_v_tiered(ctx0, il, n_res, n_chunk);
+                ggml_tensor * k_chunk = mctx_cur->get_k_tiered(ctx0, il, n_res, n_chunk, temp.k);
+                ggml_tensor * v_chunk = mctx_cur->get_v_tiered(ctx0, il, n_res, n_chunk, temp.v);
                 ggml_tensor * out = build_attn_mha(q_chunk, k_chunk, v_chunk, sel_chunk, kv_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
                 ggml_build_forward_expand(gf, out);
                 tiered_prev_out = out;

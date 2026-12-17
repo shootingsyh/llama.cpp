@@ -5,6 +5,7 @@
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
 
+#include <algorithm>
 #include <unordered_map>
 #include <vector>
 
@@ -194,16 +195,42 @@ public:
     uint32_t get_tiered_stg_rows() const { return tiered_stg_rows; }
     // rows of the per-layer device cache of staged rows, 0 for plain staging (env LLAMA_KV_TIERED_CACHE_ROWS)
     uint32_t get_tiered_cache_rows() const { return tiered_cache_rows; }
+    // overflow rows of the temporary prefill staging (env LLAMA_KV_TIERED_OVF_ROWS)
+    uint32_t get_tiered_ovf_rows() const { return tiered_ovf_rows; }
+    // slot_of_cell encoding range: cache slots plus the larger overflow area, so an
+    // overflow row can be published there and duplicate entries hit it instead of
+    // each filling its own copy. age/cell_of_slot cover the same range; an overflow
+    // entry is only valid in the resolve epoch that claimed it
+    uint32_t get_tiered_enc_rows() const {
+        return tiered_cache_rows + std::max(tiered_ovf_rows, tiered_cache_rows);
+    }
 
-    // staging views over the first n_rows staged rows: [n_embd_head, n_head_kv, n_rows, 1]
-    ggml_tensor * get_k_tiered(ggml_context * ctx, int32_t il, int64_t n_res, int64_t n_chunk) const;
-    ggml_tensor * get_v_tiered(ggml_context * ctx, int32_t il, int64_t n_res, int64_t n_chunk) const;
+    // temporary staging for one grouped prefill chunk, allocated in the graph (compute
+    // buffer) and reused by the allocator across chunks and layers: the sentinel and
+    // cache slots are copied from the layer cache, then the chunk fill writes its
+    // misses into the slots and the large overflow area past them. decode-shaped
+    // lists keep using the layer cache directly, with cache_rows overflow rows
+    struct tiered_temp {
+        ggml_tensor * k      = nullptr;
+        ggml_tensor * v      = nullptr;
+        ggml_tensor * copy_k = nullptr; // slot copy nodes, expand before the fill
+        ggml_tensor * copy_v = nullptr;
+    };
+    tiered_temp build_tiered_temp(ggml_context * ctx, int32_t il) const;
+
+    // staging views over the staged rows: [n_embd_head, n_head_kv, n_rows, 1].
+    // temp, when given, is the temporary staging tensor to view instead of the layer cache
+    ggml_tensor * get_k_tiered(ggml_context * ctx, int32_t il, int64_t n_res, int64_t n_chunk,
+            ggml_tensor * temp = nullptr) const;
+    ggml_tensor * get_v_tiered(ggml_context * ctx, int32_t il, int64_t n_res, int64_t n_chunk,
+            ggml_tensor * temp = nullptr) const;
 
     // copy the host rows listed in sel_rows ([n_res, n_groups] I32, -1 = padding) into the staging
     // tensors, compacted in list order, and return the row list of the compacted rows for
-    // ggml_flash_attn_ext_rows. the returned view depends on the copy, so attention follows it
+    // ggml_flash_attn_ext_rows. the returned view depends on the copy, so attention follows it.
+    // temp, when given, takes the fill instead of the layer cache (see build_tiered_temp)
     ggml_tensor * build_tiered_fill(ggml_context * ctx, ggml_tensor * sel_rows, int32_t il,
-            ggml_tensor ** deps = nullptr, int n_deps = 0) const;
+            ggml_tensor ** deps = nullptr, int n_deps = 0, const tiered_temp * temp = nullptr) const;
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
@@ -342,8 +369,8 @@ private:
         // staging cache state, null without the cache. slot_of_cell/cell_of_slot hold
         // gen*(rows + 1) + index + 1, 0 for none, so bumping the generation invalidates all
         ggml_tensor * cache_slot_of_cell = nullptr; // I32 [kv_size]
-        ggml_tensor * cache_cell_of_slot = nullptr; // I32 [cache_rows]
-        ggml_tensor * cache_age          = nullptr; // I32 [cache_rows] epoch of the last use
+        ggml_tensor * cache_cell_of_slot = nullptr; // I32 [enc_rows] slots, then overflow rows
+        ggml_tensor * cache_age          = nullptr; // I32 [enc_rows] epoch of the last use
         ggml_tensor * cache_clock        = nullptr; // I32 [8] epoch, misses, hits, misses, overflow, gen, cursor
 
         // explicit per-layer mode. k_stg alone cannot say it: a split layer keeps its pooled
@@ -368,6 +395,7 @@ private:
     uint32_t indexer_pool_slots = 0; // pooled slots per stream: kv_size/kpool
     uint32_t tiered_stg_rows   = 0;
     uint32_t tiered_cache_rows = 0;
+    uint32_t tiered_ovf_rows   = 0; // overflow rows of the temporary prefill staging
     uint32_t tiered_cache_gen  = 1;
 
     // drop every staged row: the next resolve misses on all cells
@@ -376,6 +404,10 @@ private:
     // staging shared by the tiered layers, null when no layer is tiered
     ggml_tensor * tiered_k_stg = nullptr;
     ggml_tensor * tiered_v_stg = nullptr;
+    // temporary grouped-prefill staging, one pair shared by layers and chunks (they
+    // attend one after another in graph order), null when tiered_ovf_rows is 0
+    ggml_tensor * tiered_k_temp = nullptr;
+    ggml_tensor * tiered_v_temp = nullptr;
 
     // host buffer type the tiered K/V was allocated from, to detect a pageable fallback
     ggml_backend_buffer_type_t tiered_buft_host = nullptr;
@@ -527,10 +559,15 @@ public:
     bool is_tiered(int32_t il) const;
     uint32_t get_tiered_stg_rows() const;
     uint32_t get_tiered_cache_rows() const;
-    ggml_tensor * get_k_tiered(ggml_context * ctx, int32_t il, int64_t n_res, int64_t n_chunk) const;
-    ggml_tensor * get_v_tiered(ggml_context * ctx, int32_t il, int64_t n_res, int64_t n_chunk) const;
+    uint32_t get_tiered_ovf_rows() const;
+    llama_kv_cache::tiered_temp build_tiered_temp(ggml_context * ctx, int32_t il) const;
+    ggml_tensor * get_k_tiered(ggml_context * ctx, int32_t il, int64_t n_res, int64_t n_chunk,
+            ggml_tensor * temp = nullptr) const;
+    ggml_tensor * get_v_tiered(ggml_context * ctx, int32_t il, int64_t n_res, int64_t n_chunk,
+            ggml_tensor * temp = nullptr) const;
     ggml_tensor * build_tiered_fill(ggml_context * ctx, ggml_tensor * sel_rows, int32_t il,
-            ggml_tensor ** deps = nullptr, int n_deps = 0) const;
+            ggml_tensor ** deps = nullptr, int n_deps = 0,
+            const llama_kv_cache::tiered_temp * temp = nullptr) const;
 
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;

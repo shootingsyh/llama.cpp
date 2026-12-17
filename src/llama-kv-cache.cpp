@@ -128,6 +128,13 @@ llama_kv_cache::llama_kv_cache(
                     4*hparams.indexer_top_k : 8192;
             const char * env_cache = getenv("LLAMA_KV_TIERED_CACHE_ROWS");
             tiered_cache_rows = env_cache != nullptr ? (uint32_t) std::max(0, atoi(env_cache)) : cache_rows_default;
+            // grouped prefill chunks stage into a temporary staging pair with this many
+            // overflow rows past the cache slots, so a 16-group chunk (128 tokens) does
+            // not run past the staging and read the sentinel. one pair is shared by the
+            // layers and chunks, which attend one after another; decode keeps the layer
+            // cache and its cache_rows overflow rows
+            const char * env_ovf = getenv("LLAMA_KV_TIERED_OVF_ROWS");
+            tiered_ovf_rows = env_ovf != nullptr ? (uint32_t) std::max(0, atoi(env_ovf)) : 6*tiered_cache_rows;
             // decode-shaped lists resolve set-associatively (4 ways, slot from a hash of
             // the cell: one tag read instead of the sampled-LRU table chain), grouped
             // prefill lists keep the sampled-LRU resolve, whose capacity use is better
@@ -139,23 +146,26 @@ llama_kv_cache::llama_kv_cache(
                 LLAMA_LOG_WARN("%s: tiered cache rows %u is not 4*power-of-two, keeping sampled-LRU resolve on decode lists\n",
                         __func__, tiered_cache_rows);
             }
-            LLAMA_LOG_INFO("%s: tiered KV storage on: full K/V in pinned host memory, %u shared staging rows, %u cache rows per layer%s\n",
-                    __func__, tiered_stg_rows, tiered_cache_rows,
+            LLAMA_LOG_INFO("%s: tiered KV storage on: full K/V in pinned host memory, %u shared staging rows, %u cache rows per layer, %u temporary overflow rows%s\n",
+                    __func__, tiered_stg_rows, tiered_cache_rows, tiered_ovf_rows,
                     tiered_sa ? ", set-associative staging cache (decode lists only)" : "");
             if (tiered_cache_rows > 0) {
-                // a chunk is 4 groups of 8 tokens, each token selecting at most
+                // a grouped chunk is 16 groups of 8 tokens, each token selecting at most
                 // indexer_top_k + kpool cells, so its distinct live cells are bounded by
-                // 32*(top_k + kpool). the resolve can stage at most slots + overflow =
-                // 2*cache_rows of them (hits already in slots included); past that the
-                // excess reads the zero sentinel. warn at construction, where the numbers
-                // are known, instead of only counting it at resolve time
-                const uint64_t distinct_max = 32ull*(hparams.indexer_top_k + hparams.indexer_kpool);
-                if (2ull*tiered_cache_rows < distinct_max) {
-                    LLAMA_LOG_WARN("%s: tiered cache rows %u stage at most %u distinct cells per chunk, "
-                            "but a chunk can select up to %llu: excess entries will read the zero sentinel "
-                            "(raise LLAMA_KV_TIERED_CACHE_ROWS)\n",
-                            __func__, tiered_cache_rows, 2*tiered_cache_rows,
-                            (unsigned long long) distinct_max);
+                // 128*(top_k + kpool). the resolve can stage at most slots + overflow of
+                // them (hits already in slots included, overflow rows are per entry, not
+                // deduplicated); past that the excess reads the zero sentinel. warn at
+                // construction, where the numbers are known, instead of only counting it
+                // at resolve time. the bound is loose: selections overlap heavily, so the
+                // measured overflow demand of a 16-group chunk is far below it
+                const uint64_t distinct_max = 128ull*(hparams.indexer_top_k + hparams.indexer_kpool);
+                const uint64_t capacity = uint64_t(tiered_cache_rows) + tiered_ovf_rows;
+                if (capacity < distinct_max) {
+                    LLAMA_LOG_WARN("%s: tiered cache rows %u + overflow rows %u stage at most %llu entries per chunk, "
+                            "but a chunk can select up to %llu distinct cells: excess entries will read the zero sentinel "
+                            "(raise LLAMA_KV_TIERED_OVF_ROWS)\n",
+                            __func__, tiered_cache_rows, tiered_ovf_rows,
+                            (unsigned long long) capacity, (unsigned long long) distinct_max);
                 }
             }
         } else if (want && !hparams.is_mla()) {
@@ -427,8 +437,8 @@ llama_kv_cache::llama_kv_cache(
             ggml_format_name(v_stg, "cache_%sv_stg_l%d", name_tag, il);
 
             cache_slot_of_cell = ggml_new_tensor_1d(ctx_dev, GGML_TYPE_I32, kv_size);
-            cache_cell_of_slot = ggml_new_tensor_1d(ctx_dev, GGML_TYPE_I32, tiered_cache_rows);
-            cache_age          = ggml_new_tensor_1d(ctx_dev, GGML_TYPE_I32, tiered_cache_rows);
+            cache_cell_of_slot = ggml_new_tensor_1d(ctx_dev, GGML_TYPE_I32, get_tiered_enc_rows());
+            cache_age          = ggml_new_tensor_1d(ctx_dev, GGML_TYPE_I32, get_tiered_enc_rows());
             cache_clock        = ggml_new_tensor_1d(ctx_dev, GGML_TYPE_I32, 8);
             ggml_format_name(cache_slot_of_cell, "cache_%stiered_slot_of_cell_l%d", name_tag, il);
             ggml_format_name(cache_cell_of_slot, "cache_%stiered_cell_of_slot_l%d", name_tag, il);
@@ -438,6 +448,13 @@ llama_kv_cache::llama_kv_cache(
             if (tiered_k_stg == nullptr) {
                 tiered_k_stg = k_stg;
                 tiered_v_stg = v_stg;
+            }
+            if (tiered_ovf_rows > 0 && tiered_k_temp == nullptr) {
+                const int64_t n_temp = 1 + (int64_t) tiered_cache_rows + tiered_ovf_rows;
+                tiered_k_temp = ggml_new_tensor_2d(ctx_dev, type_k, n_embd_k_gqa, n_temp);
+                tiered_v_temp = ggml_new_tensor_2d(ctx_dev, type_v, n_embd_v_gqa, n_temp);
+                ggml_format_name(tiered_k_temp, "cache_%sk_temp", name_tag);
+                ggml_format_name(tiered_v_temp, "cache_%sv_temp", name_tag);
             }
         } else if (layer_tiered) {
             // the layers attend one after another, so they share one staging pair
@@ -541,11 +558,14 @@ llama_kv_cache::llama_kv_cache(
                 }
                 tiered = false;
                 tiered_cache_rows = 0;
+                tiered_ovf_rows = 0;
                 // the staging buffers stay allocated (and in the memory breakdown) but
                 // nothing references them now; dropping the pointers keeps the accounting
                 // below from reporting a tiered layout that was just disabled
                 tiered_k_stg = nullptr;
                 tiered_v_stg = nullptr;
+                tiered_k_temp = nullptr;
+                tiered_v_temp = nullptr;
                 if (indexer_split) {
                     throw std::runtime_error("indexer split needs pinned host memory for the raw keys");
                 }
@@ -619,7 +639,8 @@ llama_kv_cache::llama_kv_cache(
                 break;
             }
         }
-        size_t staging_bytes = 0;
+        size_t staging_bytes = tiered_k_temp != nullptr ?
+                ggml_nbytes(tiered_k_temp) + ggml_nbytes(tiered_v_temp) : 0;
         for (const auto & layer : layers) {
             if ((layer.tiered || layer.split) && (tiered_cache_rows > 0 || indexer_split || layer.k_stg == tiered_k_stg)) {
                 // indexer split layers have no v_stg: k_stg holds the pooled rows
@@ -783,12 +804,13 @@ void llama_kv_cache::tiered_cache_invalidate() {
     // whole cache without clearing the tables. the write is synchronous, which also orders
     // it against the resolves of the graphs computed so far
     tiered_cache_gen++;
-    // entries are gen*(rows + 1) + index + 1, rows = cache_rows or kv_size. with
-    // M = max(kv_size, cache_rows) + 1 the largest entry is (gen + 1)*M - 1, which fits
-    // int32 iff gen <= 2^31/M - 1 = gen_max (gen == gen_max is safe). past it, zero the
+    // entries are gen*(rows + 1) + index + 1, rows = enc_rows or kv_size, plus the
+    // overflow claim marker (gen + 1)*(enc_rows + 1). with M = max(kv_size, enc_rows) + 1
+    // the largest entry is at most (gen + 1)*M, which fits int32 iff
+    // gen <= INT32_MAX/M - 1 = gen_max (gen == gen_max is safe). past it, zero the
     // tables and start over
-    const uint64_t mult    = uint64_t(std::max(get_size(), tiered_cache_rows)) + 1;
-    const uint32_t gen_max = (uint32_t) ((uint64_t(INT32_MAX) + 1)/mult - 1);
+    const uint64_t mult    = uint64_t(std::max(get_size(), get_tiered_enc_rows())) + 1;
+    const uint32_t gen_max = (uint32_t) (uint64_t(INT32_MAX)/mult - 1);
     const bool wrap = tiered_cache_gen > gen_max;
     if (wrap) {
         tiered_cache_gen = 1;
@@ -798,8 +820,8 @@ void llama_kv_cache::tiered_cache_invalidate() {
             if (wrap) {
                 const std::vector<int32_t> zeros(get_size(), 0);
                 ggml_backend_tensor_set(layer.cache_slot_of_cell, zeros.data(), 0, zeros.size()*sizeof(int32_t));
-                ggml_backend_tensor_set(layer.cache_cell_of_slot, zeros.data(), 0, tiered_cache_rows*sizeof(int32_t));
-                ggml_backend_tensor_set(layer.cache_age,          zeros.data(), 0, tiered_cache_rows*sizeof(int32_t));
+                ggml_backend_tensor_set(layer.cache_cell_of_slot, zeros.data(), 0, get_tiered_enc_rows()*sizeof(int32_t));
+                ggml_backend_tensor_set(layer.cache_age,          zeros.data(), 0, get_tiered_enc_rows()*sizeof(int32_t));
             }
             const int32_t gen = (int32_t) tiered_cache_gen;
             ggml_backend_tensor_set(layer.cache_clock, &gen, 5*sizeof(int32_t), sizeof(gen));
@@ -1752,10 +1774,41 @@ bool llama_kv_cache::is_tiered(int32_t il) const {
     return it != map_layer_ids.end() && layers[it->second].tiered && layers[it->second].v_stg != nullptr;
 }
 
-ggml_tensor * llama_kv_cache::get_k_tiered(ggml_context * ctx, int32_t il, int64_t n_res, int64_t n_chunk) const {
+llama_kv_cache::tiered_temp llama_kv_cache::build_tiered_temp(ggml_context * ctx, int32_t il) const {
+    const int32_t ikv = map_layer_ids.at(il);
+    const auto & layer = layers[ikv];
+
+    GGML_ASSERT(layer.tiered && layer.k_stg != nullptr && layer.v_stg != nullptr);
+    GGML_ASSERT(tiered_cache_rows > 0 && tiered_ovf_rows > 0);
+
+    const int64_t n_rows = 1 + (int64_t) tiered_cache_rows + tiered_ovf_rows;
+    const int64_t n_slot = 1 + (int64_t) tiered_cache_rows;
+
+    GGML_ASSERT(tiered_k_temp != nullptr && tiered_v_temp != nullptr);
+    GGML_ASSERT(tiered_k_temp->ne[1] == n_rows && tiered_v_temp->ne[1] == n_rows);
+
+    tiered_temp temp;
+    temp.k = tiered_k_temp;
+    temp.v = tiered_v_temp;
+
+    // copy the sentinel and the cache slots; the fill then overwrites the slots it
+    // claims and writes the overflow area. hits read the copy, so the layer cache
+    // itself is only read here and written by the scatter, never by the chunk fill
+    temp.copy_k = ggml_cpy(ctx,
+            ggml_view_2d(ctx, layer.k_stg, layer.k_stg->ne[0], n_slot, layer.k_stg->nb[1], 0),
+            ggml_view_2d(ctx, temp.k, temp.k->ne[0], n_slot, temp.k->nb[1], 0));
+    temp.copy_v = ggml_cpy(ctx,
+            ggml_view_2d(ctx, layer.v_stg, layer.v_stg->ne[0], n_slot, layer.v_stg->nb[1], 0),
+            ggml_view_2d(ctx, temp.v, temp.v->ne[0], n_slot, temp.v->nb[1], 0));
+
+    return temp;
+}
+
+ggml_tensor * llama_kv_cache::get_k_tiered(ggml_context * ctx, int32_t il, int64_t n_res, int64_t n_chunk,
+        ggml_tensor * temp) const {
     const int32_t ikv = map_layer_ids.at(il);
 
-    auto * k_stg = layers[ikv].k_stg;
+    auto * k_stg = temp != nullptr ? temp : layers[ikv].k_stg;
     GGML_ASSERT(k_stg != nullptr);
 
     if (tiered_cache_rows > 0) {
@@ -1780,10 +1833,11 @@ ggml_tensor * llama_kv_cache::get_k_tiered(ggml_context * ctx, int32_t il, int64
             0);
 }
 
-ggml_tensor * llama_kv_cache::get_v_tiered(ggml_context * ctx, int32_t il, int64_t n_res, int64_t n_chunk) const {
+ggml_tensor * llama_kv_cache::get_v_tiered(ggml_context * ctx, int32_t il, int64_t n_res, int64_t n_chunk,
+        ggml_tensor * temp) const {
     const int32_t ikv = map_layer_ids.at(il);
 
-    auto * v_stg = layers[ikv].v_stg;
+    auto * v_stg = temp != nullptr ? temp : layers[ikv].v_stg;
     GGML_ASSERT(v_stg != nullptr && !v_trans);
 
     if (tiered_cache_rows > 0) {
@@ -1806,13 +1860,13 @@ ggml_tensor * llama_kv_cache::get_v_tiered(ggml_context * ctx, int32_t il, int64
 }
 
 ggml_tensor * llama_kv_cache::build_tiered_fill(ggml_context * ctx, ggml_tensor * sel_rows, int32_t il,
-        ggml_tensor ** deps, int n_deps) const {
+        ggml_tensor ** deps, int n_deps, const tiered_temp * temp) const {
     const int32_t ikv = map_layer_ids.at(il);
     const auto & layer = layers[ikv];
 
     GGML_ASSERT(layer.tiered && layer.k_stg != nullptr && layer.v_stg != nullptr);
     GGML_ASSERT(sel_rows->type == GGML_TYPE_I32);
-    GGML_ASSERT(n_deps >= 0 && n_deps <= 4);
+    GGML_ASSERT(n_deps >= 0 && n_deps <= 2); // resolve op src limit, see ggml_custom_inplace
 
     const int64_t n_res   = sel_rows->ne[0];
     const int64_t n_group = sel_rows->ne[1];
@@ -1826,11 +1880,14 @@ ggml_tensor * llama_kv_cache::build_tiered_fill(ggml_context * ctx, ggml_tensor 
         // and writes the (dst row, host row) miss pairs the fill then copies
         GGML_ASSERT(ggml_is_contiguous(sel_rows));
         GGML_ASSERT(layer.cache_slot_of_cell != nullptr);
+        GGML_ASSERT(temp == nullptr || (temp->k != nullptr && temp->v != nullptr &&
+                temp->k->ne[1] == 1 + (int64_t) tiered_cache_rows + tiered_ovf_rows &&
+                temp->v->ne[1] == temp->k->ne[1]));
 
         ggml_tensor * misses = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n, 2);
 
-        ggml_tensor * rargs[9] = { misses, layer.cache_slot_of_cell, layer.cache_cell_of_slot,
-                layer.cache_age, layer.cache_clock, layer.k_stg, nullptr, nullptr, nullptr };
+        ggml_tensor * rargs[8] = { misses, layer.cache_slot_of_cell, layer.cache_cell_of_slot,
+                layer.cache_age, layer.cache_clock, layer.k_stg, nullptr, nullptr };
         for (int i = 0; i < n_deps; ++i) {
             rargs[6 + i] = deps[i];
         }
@@ -1844,10 +1901,17 @@ ggml_tensor * llama_kv_cache::build_tiered_fill(ggml_context * ctx, ggml_tensor 
         // of tables and switching per list shape needs no invalidation
         const int64_t n_res_decode = GGML_PAD(hparams.indexer_top_k + hparams.indexer_kpool - 1, 256);
         rows->op_params[GGML_INTERNAL_OP_PARAMS + 2] = tiered_sa && n_res == n_res_decode ? 1 : 0;
+        // overflow rows past the slots: the temporary staging of a grouped chunk has
+        // tiered_ovf_rows of them, the layer cache itself has cache_rows
+        rows->op_params[GGML_INTERNAL_OP_PARAMS + 3] = (int32_t) (temp != nullptr ? tiered_ovf_rows : tiered_cache_rows);
+        rows->op_params[GGML_INTERNAL_OP_PARAMS + 4] = (int32_t) get_tiered_enc_rows();
 
         // the fill copies the misses into the cache rows the resolve picked, in place on
         // the row list so that attention, which reads the list, follows the copy
-        ggml_tensor * fargs[4] = { misses, layer.k_stg, layer.v_stg, layer.cache_clock };
+        ggml_tensor * fargs[4] = { misses,
+                temp != nullptr ? temp->k : layer.k_stg,
+                temp != nullptr ? temp->v : layer.v_stg,
+                layer.cache_clock };
         ggml_tensor * fill = ggml_custom_inplace(ctx, rows, fargs, 4, nullptr, 1,
                 const_cast<char *>("ggml_internal_cache_fill"));
         const int64_t addr_k = (intptr_t) layer.k->data;
@@ -2097,6 +2161,7 @@ struct tiered_cache_state {
     ggml_tensor * k_stg        = nullptr;
     ggml_tensor * v_stg        = nullptr;
     int32_t       cache_rows   = 0;
+    int32_t       enc_rows     = 0; // slot_of_cell encoding range, see get_tiered_enc_rows
 };
 // both resolves maintain slot_of_cell, so the scatter always finds the staged slot
 // through it, whichever resolve placed the row
@@ -2111,6 +2176,7 @@ static ggml_tensor * build_tiered_scatter(ggml_context * ctx, ggml_tensor * cur,
     memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], &addr, sizeof(addr));
     if (cache.slot_of_cell != nullptr) {
         res->op_params[GGML_INTERNAL_OP_PARAMS + 5] = cache.cache_rows; // update the staged slot
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 7] = cache.enc_rows;
     }
     if (quant_q8_0) {
         res->op_params[GGML_INTERNAL_OP_PARAMS + 6] = 1; // F32 rows in, q8_0 host rows out
@@ -2133,6 +2199,7 @@ static ggml_tensor * build_tiered_scatter2(ggml_context * ctx, ggml_tensor * k_c
     res->op_params[GGML_INTERNAL_OP_PARAMS + 4] = 1; // second src/host pair
     if (cache.slot_of_cell != nullptr) {
         res->op_params[GGML_INTERNAL_OP_PARAMS + 5] = cache.cache_rows; // update the staged slots
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 7] = cache.enc_rows;
     }
     return res;
 }
@@ -2159,7 +2226,7 @@ ggml_tensor * llama_kv_cache::cpy_kv_tiered(ggml_context * ctx, ggml_tensor * k_
     }
     const auto & layer = layers[ikv];
     return build_tiered_scatter2(ctx, k_cur, v_cur, idxs, k, v, layer.k_stg,
-            { layer.cache_slot_of_cell, layer.cache_clock, layer.k_stg, layer.v_stg, (int32_t) tiered_cache_rows });
+            { layer.cache_slot_of_cell, layer.cache_clock, layer.k_stg, layer.v_stg, (int32_t) tiered_cache_rows, (int32_t) get_tiered_enc_rows() });
 }
 
 ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const {
@@ -2205,7 +2272,7 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
         }
         const auto & layer = layers[ikv];
         return build_tiered_scatter(ctx, k_cur, k_idxs, k, layer.k_stg,
-                { layer.cache_slot_of_cell, layer.cache_clock, layer.k_stg, nullptr, (int32_t) tiered_cache_rows });
+                { layer.cache_slot_of_cell, layer.cache_clock, layer.k_stg, nullptr, (int32_t) tiered_cache_rows, (int32_t) get_tiered_enc_rows() });
     }
 
     const int64_t n_stream = k->ne[2];
@@ -2253,7 +2320,7 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
             }
             const auto & layer = layers[ikv];
             return build_tiered_scatter(ctx, v_cur, v_idxs, v, layer.v_stg,
-                    { layer.cache_slot_of_cell, layer.cache_clock, nullptr, layer.v_stg, (int32_t) tiered_cache_rows });
+                    { layer.cache_slot_of_cell, layer.cache_clock, nullptr, layer.v_stg, (int32_t) tiered_cache_rows, (int32_t) get_tiered_enc_rows() });
         }
 
         if (n_stream > 1) {
@@ -3949,17 +4016,27 @@ uint32_t llama_kv_cache_context::get_tiered_cache_rows() const {
     return kv->get_tiered_cache_rows();
 }
 
-ggml_tensor * llama_kv_cache_context::get_k_tiered(ggml_context * ctx, int32_t il, int64_t n_res, int64_t n_chunk) const {
-    return kv->get_k_tiered(ctx, il, n_res, n_chunk);
+uint32_t llama_kv_cache_context::get_tiered_ovf_rows() const {
+    return kv->get_tiered_ovf_rows();
 }
 
-ggml_tensor * llama_kv_cache_context::get_v_tiered(ggml_context * ctx, int32_t il, int64_t n_res, int64_t n_chunk) const {
-    return kv->get_v_tiered(ctx, il, n_res, n_chunk);
+llama_kv_cache::tiered_temp llama_kv_cache_context::build_tiered_temp(ggml_context * ctx, int32_t il) const {
+    return kv->build_tiered_temp(ctx, il);
+}
+
+ggml_tensor * llama_kv_cache_context::get_k_tiered(ggml_context * ctx, int32_t il, int64_t n_res, int64_t n_chunk,
+        ggml_tensor * temp) const {
+    return kv->get_k_tiered(ctx, il, n_res, n_chunk, temp);
+}
+
+ggml_tensor * llama_kv_cache_context::get_v_tiered(ggml_context * ctx, int32_t il, int64_t n_res, int64_t n_chunk,
+        ggml_tensor * temp) const {
+    return kv->get_v_tiered(ctx, il, n_res, n_chunk, temp);
 }
 
 ggml_tensor * llama_kv_cache_context::build_tiered_fill(ggml_context * ctx, ggml_tensor * sel_rows, int32_t il,
-        ggml_tensor ** deps, int n_deps) const {
-    return kv->build_tiered_fill(ctx, sel_rows, il, deps, n_deps);
+        ggml_tensor ** deps, int n_deps, const llama_kv_cache::tiered_temp * temp) const {
+    return kv->build_tiered_fill(ctx, sel_rows, il, deps, n_deps, temp);
 }
 
 ggml_tensor * llama_kv_cache_context::get_k_scale(int32_t il) const {

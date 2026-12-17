@@ -942,7 +942,8 @@ static __global__ void cache_scatter_rows(
         const char * src1_ptr, char * host1_ptr,
         const int n, const int64_t row_size, const int64_t src_stride, const int64_t src1_stride,
         const int32_t * slot_of_cell_ptr = nullptr, const int32_t * clock_ptr = nullptr,
-        char * cache0_ptr = nullptr, char * cache1_ptr = nullptr, const int cache_rows = 0) {
+        char * cache0_ptr = nullptr, char * cache1_ptr = nullptr, const int cache_rows = 0,
+        const int enc_rows = 0) {
     const char    * GGML_CUDA_RESTRICT src   = src_ptr;
     const char    * GGML_CUDA_RESTRICT src1  = src1_ptr;
     const int64_t * GGML_CUDA_RESTRICT idxs  = idxs_ptr;
@@ -970,8 +971,8 @@ static __global__ void cache_scatter_rows(
             const int gen = clock_ptr[5];
             int slot = -1;
             const int v = slot_of_cell_ptr[idxs[k]];
-            if (v > 0 && (v - 1)/(cache_rows + 1) == gen) {
-                const int s = (v - 1) % (cache_rows + 1);
+            if (v > 0 && (v - 1)/(enc_rows + 1) == gen) {
+                const int s = (v - 1) % (enc_rows + 1);
                 if (s < cache_rows) {
                     slot = s;
                 }
@@ -1168,7 +1169,8 @@ static void ggml_cuda_internal_cache_scatter(ggml_backend_cuda_context & ctx, gg
             rows1 ? (const char *) rows1->data : nullptr, host1, n,
             (int64_t) ggml_row_size(rows->type, rows->ne[0]), (int64_t) rows->nb[1],
             rows1 ? (int64_t) rows1->nb[1] : 0,
-            slot_of_cell, clock, cache0, cache1, cache_rows);
+            slot_of_cell, clock, cache0, cache1, cache_rows,
+            dst->op_params[GGML_INTERNAL_OP_PARAMS + 7]);
         }
     }
 
@@ -1213,12 +1215,14 @@ static void ggml_cuda_internal_cache_scatter(ggml_backend_cuda_context & ctx, gg
 //        generation, victim cursor, overflow count of this resolve
 #define TIERED_CACHE_CLAIMED INT32_MAX
 
-static __device__ __forceinline__ int tiered_cache_decode_slot(const int v, const int gen, const int cache_rows) {
-    if (v <= 0 || (v - 1)/(cache_rows + 1) != gen) {
+// slot_of_cell holds gen*(enc_rows + 1) + index + 1, index in [0, cache_rows) for a
+// cache slot and [cache_rows, enc_rows) for an overflow row of some resolve
+static __device__ __forceinline__ int tiered_cache_decode_slot(const int v, const int gen, const int enc_rows) {
+    if (v <= 0 || (v - 1)/(enc_rows + 1) != gen) {
         return -1;
     }
-    const int s = (v - 1) % (cache_rows + 1);
-    return s < cache_rows ? s : -1;
+    const int s = (v - 1) % (enc_rows + 1);
+    return s < enc_rows ? s : -1;
 }
 
 static __device__ __forceinline__ int tiered_cache_decode_cell(const int v, const int gen, const int kv_size) {
@@ -1243,7 +1247,7 @@ static __global__ void tiered_cache_epoch(int32_t * clock) {
 static __global__ void tiered_cache_resolve(
         int32_t * list_ptr, int32_t * misses_ptr, int32_t * slot_of_cell_ptr,
         int32_t * cell_of_slot_ptr, int32_t * age_ptr, int32_t * clock_ptr,
-        const int n, const int cache_rows, const int kv_size) {
+        const int n, const int cache_rows, const int kv_size, const int ovf_rows, const int enc_rows) {
     int32_t * GGML_CUDA_RESTRICT list         = list_ptr;
     int32_t * GGML_CUDA_RESTRICT misses       = misses_ptr;
     int32_t * GGML_CUDA_RESTRICT slot_of_cell = slot_of_cell_ptr;
@@ -1268,11 +1272,30 @@ static __global__ void tiered_cache_resolve(
             continue;
         }
 
+        // overflow claim marker in slot_of_cell: one duplicate entry claims the cell
+        // before taking an overflow row, the others wait and then hit its row. without
+        // it every concurrent duplicate takes and fills its own overflow row
+        const int claimed = gen*(enc_rows + 1) + enc_rows + 1;
         bool done = false;
         for (int attempt = 0; attempt < 128 && !done; ++attempt) {
             const int v = atomicAdd(&slot_of_cell[c], 0);
-            const int s = tiered_cache_decode_slot(v, gen, cache_rows);
-            if (s >= 0) {
+            if (v == claimed) {
+                continue; // a duplicate is claiming an overflow row for this cell
+            }
+            const int s = tiered_cache_decode_slot(v, gen, enc_rows);
+            if (s >= cache_rows && s < cache_rows + ovf_rows) {
+                // overflow row of this resolve: duplicate entries hit the copy the
+                // winner filled instead of each filling their own. a row from an
+                // earlier resolve (age != epoch) or reused for another cell is stale
+                if (atomicAdd(&age[s], 0) == epoch &&
+                        tiered_cache_decode_cell(atomicAdd(&cell_of_slot[s], 0), gen, kv_size) == c) {
+                    list[i] = s + 1;
+                    atomicAdd(&clock[2], 1);
+                    done = true;
+                }
+                // stale or mid-claim: fall through to the miss path below, which
+                // republishes slot_of_cell for this cell
+            } else if (s >= 0 && s < cache_rows) {
                 const int a = atomicAdd(&age[s], 0);
                 if (a == TIERED_CACHE_CLAIMED) {
                     continue; // an evictor is mid-flight on this slot, look again
@@ -1311,18 +1334,43 @@ static __global__ void tiered_cache_resolve(
                 }
             }
             if (best < 0) {
-                break; // every sampled slot is pinned by this chunk: overflow below
+                // every sampled slot is pinned by this chunk: stage in the overflow
+                // rows past the slots, copied like a miss but not kept in the cache.
+                // claim the cell first so duplicates hit this copy; age/cell_of_slot
+                // mark the row valid for this epoch only
+                if (atomicCAS(&slot_of_cell[c], v, claimed) != v) {
+                    continue; // a duplicate won the cell, hit theirs on the next attempt
+                }
+                const int oi = atomicAdd(&clock[7], 1);
+                if (oi < ovf_rows) {
+                    const int s = cache_rows + oi;
+                    cell_of_slot[s] = gen*(kv_size + 1) + c + 1;
+                    atomicExch(&age[s], epoch);
+                    __threadfence();
+                    atomicExch(&slot_of_cell[c], gen*(enc_rows + 1) + s + 1);
+                    const int mi = atomicAdd(&clock[1], 1);
+                    misses[mi]     = s + 1;
+                    misses[n + mi] = c;
+                    list[i] = s + 1;
+                } else {
+                    atomicExch(&slot_of_cell[c], v); // restore, duplicates retry and count too
+                    list[i] = -1; // past the overflow rows too: read the sentinel, count it
+                    atomicAdd(&clock[4], 1);
+                }
+                atomicAdd(&clock[3], 1);
+                done = true;
+                break;
             }
             if (atomicCAS(&age[best], best_age, TIERED_CACHE_CLAIMED) != best_age) {
                 continue;
             }
             const int old = tiered_cache_decode_cell(cell_of_slot[best], gen, kv_size);
             if (old >= 0) {
-                atomicCAS(&slot_of_cell[old], gen*(cache_rows + 1) + best + 1, 0);
+                atomicCAS(&slot_of_cell[old], gen*(enc_rows + 1) + best + 1, 0);
             }
             cell_of_slot[best] = gen*(kv_size + 1) + c + 1;
             __threadfence();
-            if (atomicCAS(&slot_of_cell[c], v, gen*(cache_rows + 1) + best + 1) != v) {
+            if (atomicCAS(&slot_of_cell[c], v, gen*(enc_rows + 1) + best + 1) != v) {
                 // a duplicate entry won the cell: release the slot and hit theirs
                 cell_of_slot[best] = 0;
                 __threadfence();
@@ -1338,19 +1386,8 @@ static __global__ void tiered_cache_resolve(
             done = true;
         }
         if (!done) {
-            // the chunk pins every slot this entry could take: stage it in the overflow
-            // rows past the slots, copied like a miss but not kept in the cache
-            const int oi = atomicAdd(&clock[7], 1);
-            if (oi < cache_rows) {
-                const int row  = 1 + cache_rows + oi;
-                const int mi   = atomicAdd(&clock[1], 1);
-                misses[mi]     = row;
-                misses[n + mi] = c;
-                list[i] = row;
-            } else {
-                list[i] = -1; // past the overflow rows too: read the sentinel, count it
-                atomicAdd(&clock[4], 1);
-            }
+            list[i] = -1; // attempts exhausted: read the sentinel, count it
+            atomicAdd(&clock[4], 1);
             atomicAdd(&clock[3], 1);
         }
     }
@@ -1369,7 +1406,7 @@ static __global__ void tiered_cache_resolve(
 static __global__ void tiered_cache_resolve_sa(
         int32_t * list_ptr, int32_t * misses_ptr, int32_t * slot_of_cell_ptr,
         int32_t * tags_ptr, int32_t * age_ptr, int32_t * clock_ptr,
-        const int n, const int cache_rows, const int kv_size) {
+        const int n, const int cache_rows, const int kv_size, const int ovf_rows, const int enc_rows) {
     int32_t * GGML_CUDA_RESTRICT list         = list_ptr;
     int32_t * GGML_CUDA_RESTRICT misses       = misses_ptr;
     int32_t * GGML_CUDA_RESTRICT slot_of_cell = slot_of_cell_ptr;
@@ -1470,11 +1507,11 @@ static __global__ void tiered_cache_resolve_sa(
             }
             const int old = tiered_cache_decode_cell(tw[best], gen, kv_size);
             if (old >= 0) {
-                atomicCAS(&slot_of_cell[old], gen*(cache_rows + 1) + s + 1, 0);
+                atomicCAS(&slot_of_cell[old], gen*(enc_rows + 1) + s + 1, 0);
             }
             tags[s] = want;
             __threadfence();
-            atomicExch(&slot_of_cell[c], gen*(cache_rows + 1) + s + 1);
+            atomicExch(&slot_of_cell[c], gen*(enc_rows + 1) + s + 1);
             atomicExch(&age[s], epoch);
             const int mi = atomicAdd(&clock[1], 1);
             misses[mi]     = s + 1;
@@ -1485,12 +1522,14 @@ static __global__ void tiered_cache_resolve_sa(
         }
         if (!done) {
             const int oi = atomicAdd(&clock[7], 1);
-            if (oi < cache_rows) {
-                const int row  = 1 + cache_rows + oi;
+            if (oi < ovf_rows) {
+                const int s    = cache_rows + oi;
+                tags[s] = gen*(kv_size + 1) + c + 1;
+                atomicExch(&age[s], epoch);
                 const int mi   = atomicAdd(&clock[1], 1);
-                misses[mi]     = row;
+                misses[mi]     = s + 1;
                 misses[n + mi] = c;
-                list[i] = row;
+                list[i] = s + 1;
             } else {
                 list[i] = -1;
                 atomicAdd(&clock[4], 1);
@@ -1509,6 +1548,8 @@ static bool ggml_cuda_internal_cache_resolve_supported(const ggml_tensor * op) {
     const int32_t cache_rows = op->op_params[GGML_INTERNAL_OP_PARAMS + 0];
     const int32_t kv_size    = op->op_params[GGML_INTERNAL_OP_PARAMS + 1];
     const int32_t sa         = op->op_params[GGML_INTERNAL_OP_PARAMS + 2];
+    const int32_t ovf_rows   = op->op_params[GGML_INTERNAL_OP_PARAMS + 3];
+    const int32_t enc_rows   = op->op_params[GGML_INTERNAL_OP_PARAMS + 4];
     const int32_t sa_sets    = cache_rows/4;
 
     return op->type == GGML_TYPE_I32 && ggml_is_contiguous(op) &&
@@ -1518,16 +1559,18 @@ static bool ggml_cuda_internal_cache_resolve_supported(const ggml_tensor * op) {
         slot_of_cell != nullptr && slot_of_cell->type == GGML_TYPE_I32 && ggml_is_contiguous(slot_of_cell) &&
         slot_of_cell->ne[0] == kv_size &&
         cell_of_slot != nullptr && cell_of_slot->type == GGML_TYPE_I32 && ggml_is_contiguous(cell_of_slot) &&
-        cell_of_slot->ne[0] == cache_rows &&
-        age != nullptr && age->type == GGML_TYPE_I32 && ggml_is_contiguous(age) && age->ne[0] == cache_rows &&
+        cell_of_slot->ne[0] == enc_rows &&
+        age != nullptr && age->type == GGML_TYPE_I32 && ggml_is_contiguous(age) && age->ne[0] == enc_rows &&
         clock != nullptr && clock->type == GGML_TYPE_I32 && ggml_is_contiguous(clock) && clock->ne[0] >= 8 &&
-        cache_rows > 0 && kv_size > 0;
+        cache_rows > 0 && kv_size > 0 && ovf_rows > 0 && enc_rows >= cache_rows + ovf_rows;
 }
 
 static void ggml_cuda_internal_cache_resolve(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int n          = (int) ggml_nelements(dst);
     const int cache_rows = dst->op_params[GGML_INTERNAL_OP_PARAMS + 0];
     const int kv_size    = dst->op_params[GGML_INTERNAL_OP_PARAMS + 1];
+    const int ovf_rows   = dst->op_params[GGML_INTERNAL_OP_PARAMS + 3];
+    const int enc_rows   = dst->op_params[GGML_INTERNAL_OP_PARAMS + 4];
     int32_t * clock      = (int32_t *) dst->src[5]->data;
 
     ggml_cuda_kernel_launch(tiered_cache_epoch,
@@ -1539,13 +1582,13 @@ static void ggml_cuda_internal_cache_resolve(ggml_backend_cuda_context & ctx, gg
             ggml_cuda_kernel_launch_params(dim3(blocks), dim3(CUDA_CACHE_BLOCK_SIZE), 0, ctx.stream()),
             (int32_t *) dst->data, (int32_t *) dst->src[1]->data, (int32_t *) dst->src[2]->data,
             (int32_t *) dst->src[3]->data, (int32_t *) dst->src[4]->data, clock,
-            n, cache_rows, kv_size);
+            n, cache_rows, kv_size, ovf_rows, enc_rows);
     } else {
         ggml_cuda_kernel_launch(tiered_cache_resolve,
             ggml_cuda_kernel_launch_params(dim3(blocks), dim3(CUDA_CACHE_BLOCK_SIZE), 0, ctx.stream()),
             (int32_t *) dst->data, (int32_t *) dst->src[1]->data, (int32_t *) dst->src[2]->data,
             (int32_t *) dst->src[3]->data, (int32_t *) dst->src[4]->data, clock,
-            n, cache_rows, kv_size);
+            n, cache_rows, kv_size, ovf_rows, enc_rows);
     }
 
     // overflow entries read the zero sentinel, so warn on new overflow without needing a
@@ -1561,7 +1604,9 @@ static void ggml_cuda_internal_cache_resolve(ggml_backend_cuda_context & ctx, gg
             static std::mutex by_clock_mutex;
             const std::lock_guard<std::mutex> lock(by_clock_mutex);
             stats & st = by_clock[clock];
-            if (++st.launches % 200 == 0) {
+            // with stats on, report often so a benchmark can attribute overflow to a
+            // request; the counter read synchronizes, so keep 200 for the warn-only path
+            if (++st.launches % (want_stats ? 20 : 200) == 0) {
                 int32_t now[8] = {};
                 CUDA_CHECK(cudaMemcpy(now, clock, sizeof(now), cudaMemcpyDeviceToHost));
                 const int64_t hits     = (int64_t) now[2] - st.hits;
