@@ -11,6 +11,8 @@
 #include <iterator>
 #include <stdexcept>
 #include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
 
 //
 // llama_memory_hybrid_idx
@@ -337,6 +339,8 @@ struct llama_memory_hybrid_idx::kpool_layout {
         uint32_t  strm    = 0; // Stream holding this sequence's cells
         std::vector<std::pair<llama_pos, uint32_t>> cells; // Position and stream local cell pairs, sorted by position.
         std::vector<uint32_t> pools;
+        std::vector<int32_t>  pool_slots; // indexer split only: pooled row per pool, parallel to pools
+        std::vector<uint32_t> pool_reps;  // indexer split only: rep cell per pool at the last slot update
 
         // Where the pool scan stopped, so an append resumes instead of starting over.
         size_t j_next = 0;
@@ -345,6 +349,15 @@ struct llama_memory_hybrid_idx::kpool_layout {
     std::array<seq, LLAMA_MAX_SEQ> seqs;
 
     uint32_t n_pool_real = 0;
+
+    // indexer split: pooled row slots keyed by global rep cell (stream*kv_size + cell), so
+    // sequences sharing cells share the slot. the slot space is partitioned by stream:
+    // slot = stream*(kv_size/kpool) + local slot, each stream with its own free list
+    std::unordered_map<uint32_t, int32_t> slot_of_rep;
+    std::unordered_map<uint32_t, uint32_t> rep_refs; // (seq, pool) occurrences per rep, slot freed at zero
+    std::vector<std::vector<int32_t>> free_slots; // per stream, local slots
+    std::vector<int32_t> next_slot;               // per stream, local slot
+
 };
 
 // Which pools of the layout the current ubatch must re-pool, in the layout's pool order.
@@ -476,6 +489,139 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
         lay.n_pool_real += (uint32_t) sq.pools.size();
     }
 
+    if (mem_idx->is_indexer_split()) {
+        // incremental slot maintenance: a plain append or an edit after pos_min leaves
+        // every pool before the edit untouched, so per sequence only the rep suffix past
+        // the common prefix with the last update changes slots. reps are refcounted by
+        // (seq, pool) occurrence, so sequences sharing cells share the slot and it is
+        // freed only when the last occurrence goes. removals run before additions, so a
+        // regroup reuses the slots it just freed instead of exhausting the partition. a
+        // regrouped pool keeps its rep's slot and is re-pooled through the stale mechanism
+        const uint32_t slots_per_stream = mem_idx->get_indexer_pool_slots();
+        if (lay.free_slots.size() != n_stream_kv) {
+            lay.free_slots.assign(n_stream_kv, {});
+            lay.next_slot.assign(n_stream_kv, 0);
+        }
+
+        struct seq_delta {
+            std::vector<uint32_t> reps;
+            size_t keep = 0; // common prefix with pool_reps, slots already valid
+        };
+        std::array<seq_delta, LLAMA_MAX_SEQ> deltas;
+
+        for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            auto & sq = lay.seqs[s];
+            auto & d  = deltas[s];
+            d.reps.reserve(sq.pools.size());
+            for (size_t pi = 0; pi < sq.pools.size(); ++pi) {
+                d.reps.push_back(sq.strm*mem_idx->get_size() + sq.cells[sq.pools[pi] + kpool - 1].second);
+            }
+            while (d.keep < d.reps.size() && d.keep < sq.pool_reps.size() &&
+                   d.keep < sq.pool_slots.size() && d.reps[d.keep] == sq.pool_reps[d.keep]) {
+                ++d.keep;
+            }
+        }
+
+        // reps that leave a suffix and come back in another keep their slot: the pooled
+        // row stays valid, only the refcount moves
+        std::unordered_set<uint32_t> readded;
+        for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            const auto & d = deltas[s];
+            for (size_t pi = d.keep; pi < d.reps.size(); ++pi) {
+                if (lay.slot_of_rep.find(d.reps[pi]) != lay.slot_of_rep.end()) {
+                    readded.insert(d.reps[pi]);
+                }
+            }
+        }
+
+        // capacity check before mutating, so the overflow error leaves the layout intact
+        {
+            std::unordered_map<uint32_t, uint32_t> need; // per stream, distinct new reps
+            std::unordered_set<uint32_t> seen;
+            for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                const auto & d = deltas[s];
+                for (size_t pi = d.keep; pi < d.reps.size(); ++pi) {
+                    const uint32_t rep = d.reps[pi];
+                    if (lay.slot_of_rep.find(rep) == lay.slot_of_rep.end() && seen.insert(rep).second) {
+                        need[lay.seqs[s].strm]++;
+                    }
+                }
+            }
+            // slots the removals below return to the free lists, per stream
+            std::unordered_map<uint32_t, uint32_t> removals;
+            for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                const auto & sq = lay.seqs[s];
+                for (size_t pi = deltas[s].keep; pi < sq.pool_reps.size(); ++pi) {
+                    removals[sq.pool_reps[pi]]++;
+                }
+            }
+            std::unordered_map<uint32_t, uint32_t> freed;
+            for (const auto & [rep, n_rem] : removals) {
+                auto it = lay.rep_refs.find(rep);
+                if (it != lay.rep_refs.end() && it->second == n_rem && readded.find(rep) == readded.end()) {
+                    freed[(uint32_t) (lay.slot_of_rep[rep] / (int32_t) slots_per_stream)]++;
+                }
+            }
+            for (const auto & [strm, n_need] : need) {
+                const uint32_t avail = (uint32_t) lay.free_slots[strm].size() +
+                    (slots_per_stream - (uint32_t) lay.next_slot[strm]) + freed[strm];
+                if (n_need > avail) {
+                    // distinct reps in one stream can exceed kv_size/kpool when sequences
+                    // share cells but group them with different offsets: each offset makes
+                    // its own reps. sizing the slot space for the worst case (kv_size rows)
+                    // costs about 510 MiB at a 262k pool (136 B pooled rows x 10 layers),
+                    // so fail with a clear error instead of aborting or silently aliasing
+                    // two pools onto one row
+                    throw std::runtime_error(
+                        "indexer split: distinct pool reps exceed the pooled slot space "
+                        "(kv_size/kpool per stream); sequences sharing cells with "
+                        "misaligned pool grouping need more slots than exist. "
+                        "disable LLAMA_INDEXER_SPLIT for this workload");
+                }
+            }
+        }
+
+        for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            auto & sq = lay.seqs[s];
+            for (size_t pi = deltas[s].keep; pi < sq.pool_reps.size(); ++pi) {
+                const uint32_t rep = sq.pool_reps[pi];
+                auto it = lay.rep_refs.find(rep);
+                GGML_ASSERT(it != lay.rep_refs.end() && it->second > 0);
+                if (--it->second == 0 && readded.find(rep) == readded.end()) {
+                    const int32_t slot = lay.slot_of_rep[rep];
+                    lay.free_slots[slot/slots_per_stream].push_back(slot % slots_per_stream);
+                    lay.slot_of_rep.erase(rep);
+                    lay.rep_refs.erase(it);
+                }
+            }
+        }
+
+        for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            auto & sq = lay.seqs[s];
+            auto & d  = deltas[s];
+            sq.pool_slots.resize(sq.pools.size(), -1);
+            for (size_t pi = d.keep; pi < d.reps.size(); ++pi) {
+                const uint32_t rep = d.reps[pi];
+                auto it = lay.slot_of_rep.find(rep);
+                if (it == lay.slot_of_rep.end()) {
+                    int32_t local;
+                    if (!lay.free_slots[sq.strm].empty()) {
+                        local = lay.free_slots[sq.strm].back();
+                        lay.free_slots[sq.strm].pop_back();
+                    } else {
+                        GGML_ASSERT(lay.next_slot[sq.strm] < (int32_t) slots_per_stream);
+                        local = lay.next_slot[sq.strm]++;
+                    }
+                    it = lay.slot_of_rep.emplace(rep, (int32_t) (sq.strm*slots_per_stream) + local).first;
+                    lay.rep_refs.emplace(rep, 0);
+                }
+                lay.rep_refs[rep]++;
+                sq.pool_slots[pi] = it->second;
+            }
+            sq.pool_reps = std::move(d.reps);
+        }
+    }
+
     return lay;
 }
 
@@ -495,11 +641,27 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         mem->kpool_layout_update();
         auto st = kpool_build_sizes();
         const auto * idx = mem->get_mem_idx();
-        const uint64_t n_pool_max = uint64_t(idx->get_size() / mem->get_kpool()) * idx->get_n_seq_max();
+        // distinct pools are bounded by the cells of all streams: a unified cache has one
+        // stream of kv_size cells however many sequences share it, a split cache one stream
+        // per sequence. multiplying by n_seq_max in the unified case reserved pool_mask,
+        // the pooled gather and the indexer score at n_seq_max times their real bound.
+        // sequences sharing cells (seq_cp) can still list more pools than this in one
+        // ubatch; that graph then grows the compute buffer instead of reusing the reserve
+        const uint64_t n_pool_max = uint64_t(idx->get_size() / mem->get_kpool()) * idx->get_n_stream();
         GGML_ASSERT(n_pool_max <= UINT32_MAX - 64);
         st.n_pool_real = std::max(st.n_pool_real, uint32_t(n_pool_max));
         st.n_pool_ub   = st.n_pool_real;
         st.n_new   = st.n_pool_real;
+        if (idx->is_indexer_split()) {
+            // split pools in bounded chunks (see build_qsa_sel), so the raw staging of a
+            // graph is chunk sized however many pools are new. reserving every pool as new
+            // only inflates the compute buffer by the full staging of each sparse layer.
+            // the pool list itself (pool_cells/pool_idxs/pool_mask, the pooled gather and
+            // the indexer score) is sized by n_pool_ub above in both modes; only the
+            // new-pool inputs and the raw staging follow n_new, and a regroup past the
+            // cap grows those inputs (not the staging) past the reserve
+            st.n_new = std::min(st.n_new, llama_kv_cache::indexer_pool_chunk);
+        }
         st.n_new_g = std::max(st.n_new, 1u);
         kpool_st = std::make_unique<kpool_state>(std::move(st));
         i_kpool  = 0;
@@ -597,7 +759,14 @@ llama_memory_hybrid_idx_context::kpool_access::kpool_access(ggml_context * ctx, 
     pooled   = ggml_view_2d(ctx, k, n_embd, n_cells, k->nb[1], ggml_row_size(k->type, n_tok));
 }
 
+llama_memory_hybrid_idx_context::kpool_access::kpool_access(
+        ggml_context * ctx, const llama_kv_cache * mem_idx, int32_t il, ggml_tensor * pooled) :
+    ctx(ctx), key_gate(nullptr), pooled(pooled), mem_idx(mem_idx), il(il) {}
+
 ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::gather_key_gate(ggml_tensor * idxs) const {
+    if (mem_idx != nullptr) {
+        return mem_idx->build_indexer_raw_gather(ctx, idxs, il);
+    }
     return ggml_get_rows(ctx, key_gate, idxs);
 }
 
@@ -613,6 +782,9 @@ llama_memory_hybrid_idx_context::kpool_access llama_memory_hybrid_idx_context::g
         ggml_context * ctx, int32_t il, int64_t n_embd) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
 
+    if (mem->get_mem_idx()->is_indexer_split()) {
+        return kpool_access(ctx, mem->get_mem_idx(), il, mem->get_mem_idx()->get_pooled_storage(il));
+    }
     return kpool_access(ctx, mem->get_mem_idx()->get_k_storage(il), n_embd);
 }
 
@@ -727,10 +899,27 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     }
 
     // a ubatch touches at most t_s/kpool + 1 pools per sequence, pad to that bound so the graph keeps its shape
-    // as the count moves; reserve sizes the list for every pool the cache can hold, so never pad past n_pool_max
-    const uint32_t n_pool_max = kv_size / kpool * idx->get_n_seq_max();
+    // as the count moves; reserve sizes the list for every pool the cache can hold, so never pad past n_pool_max.
+    // n_pool_max is the reserve formula: kv_size/kpool pools per stream, one stream unified,
+    // one per sequence otherwise (not n_seq_max in the unified case, where the sequences
+    // share the one stream's cells)
+    const uint32_t n_pool_max = kv_size / kpool * idx->get_n_stream();
     const uint32_t bound = ubatch.n_tokens/kpool + ubatch.n_seqs_unq;
     st.n_new_g = std::max({st.n_new, 1u, std::min({bound, kpool_pad(st.n_pool_real) - 1, n_pool_max})});
+    if (idx->is_indexer_split()) {
+        // padded entries scatter into the pad rows past the slots, one row each, so the
+        // pad count (not the total: real pools have real slots, and pooling chunks at
+        // indexer_pool_chunk) is capped at indexer_pad_rows. a large ubatch bound would
+        // otherwise pad past the pad rows. the total is also capped at one pooling chunk
+        // while n_new is below it, matching the reserve list size; a regroup with more
+        // real new pools than the chunk lists them all and the input tensors grow past
+        // the reserve (the raw staging stays chunk sized)
+        st.n_new_g = std::min(st.n_new_g, st.n_new + llama_kv_cache::indexer_pad_rows);
+        if (st.n_new < llama_kv_cache::indexer_pool_chunk) {
+            st.n_new_g = std::min(st.n_new_g, llama_kv_cache::indexer_pool_chunk);
+        }
+        st.n_new_g = std::max({st.n_new_g, st.n_new, 1u});
+    }
 }
 
 const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_context::kpool_cur() const {
@@ -749,11 +938,13 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
 
 void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos) const {
+        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos, ggml_tensor * pool_range) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
     GGML_ASSERT(ggml_backend_buffer_is_host(pool_cells->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host(pool_idxs->buffer));
-    GGML_ASSERT(ggml_backend_buffer_is_host(pool_mask->buffer));
+    GGML_ASSERT(pool_mask == nullptr || ggml_backend_buffer_is_host(pool_mask->buffer));
+    GGML_ASSERT(pool_range == nullptr || ggml_backend_buffer_is_host(pool_range->buffer));
+    GGML_ASSERT(sel_mask == nullptr || pool_mask != nullptr); // sel_mask is filled as a fill_mask side effect
     GGML_ASSERT(ggml_backend_buffer_is_host(tail_idxs->buffer));
 
     const uint32_t kpool = mem->get_kpool();
@@ -772,7 +963,8 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub));
     GGML_ASSERT(st.is_new.size() == st.n_pool_real);
-    GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
+    GGML_ASSERT(pool_mask == nullptr || (pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens));
+    GGML_ASSERT(pool_range == nullptr || (pool_range->type == GGML_TYPE_F32 && pool_range->ne[0] == 2 && pool_range->ne[1] == (int64_t) n_tokens));
     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
     GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == (int64_t) n_pool);
     GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_idxs->buffer));
@@ -787,6 +979,14 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     const uint32_t kv_size = mem->get_mem_idx()->get_size();
     const uint32_t n_stream_kv = mem->get_mem_idx()->get_n_stream();
+
+    // indexer split: pool_cells/new_pool_rep address pooled rows by slot, not rep cells.
+    // the pad entries scatter into the pad rows past the slots, one row each
+    const bool split = mem->get_mem_idx()->is_indexer_split();
+    const int64_t pad_base = split ? (int64_t) mem->get_mem_idx()->get_indexer_pool_rows() - llama_kv_cache::indexer_pad_rows : 0;
+    // only the padded entries take pad rows; n_new real pools take their slots however
+    // many there are (pooling chunks them), so the bound is on the pad count
+    GGML_ASSERT(!split || n_new_g - n_new <= llama_kv_cache::indexer_pad_rows);
 
     auto gcell = [&](const llama_memory_hybrid_idx::kpool_layout::seq & sq, uint32_t cell) {
         return (int64_t) sq.strm*kv_size + cell;
@@ -857,7 +1057,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     // the reps of all pools, the padded new entries must not write them
     const int64_t n_cells = (int64_t) kv_size*n_stream_kv;
-    std::vector<uint8_t> is_rep(n_new_g > n_new ? n_cells : 0, 0);
+    std::vector<uint8_t> is_rep(!split && n_new_g > n_new ? n_cells : 0, 0);
 
     uint32_t i_new  = 0;
     uint32_t ip_all = 0;
@@ -879,7 +1079,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
                 for (uint32_t k = 0; k < kpool; ++k) {
                     nidx[(size_t) i_new*kpool + k] = (int32_t) gcell(sq, sq.cells[j + k].second);
                 }
-                nrep[i_new] = gcell(sq, rep);
+                nrep[i_new] = split ? sq.pool_slots[pi] : gcell(sq, rep);
                 if (npos != nullptr) {
                     // a pooled key is rotated to the M-RoPE position of its first member
                     const uint32_t c = sq.cells[j].second;
@@ -899,7 +1099,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             const uint32_t ip = (uint32_t) pool_end.size();
             GGML_ASSERT(ip + 1 < n_pool);
 
-            pcell[ip] = (int32_t) gcell(sq, rep);
+            pcell[ip] = split ? sq.pool_slots[pi] : (int32_t) gcell(sq, rep);
             for (uint32_t k = 0; k < kpool; ++k) {
                 pidx[(size_t) ip*kpool + k] = (int32_t) sq.cells[j + k].second;
             }
@@ -912,7 +1112,14 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     // Padded entries re-pool cells whose pooled slot is never read: only the reps of complete pools are read.
     // Each entry takes its own cell, entries sharing one would write it from several threads in the scatter.
-    if (n_new_g > n_new) {
+    if (split && n_new_g > n_new) {
+        for (uint32_t i = n_new; i < n_new_g; ++i) {
+            for (uint32_t k = 0; k < kpool; ++k) {
+                nidx[(size_t) i*kpool + k] = (int32_t) dummy_cell;
+            }
+            nrep[i] = pad_base + (i - n_new);
+        }
+    } else if (n_new_g > n_new) {
         int64_t pad_cell = 0;
         for (uint32_t i = n_new; i < n_new_g; ++i, ++pad_cell) {
             while (pad_cell < n_cells && is_rep[pad_cell]) {
@@ -928,7 +1135,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     const uint32_t n_pool_real = (uint32_t) pool_end.size();
     for (uint32_t ip = n_pool_real; ip < n_pool; ++ip) {
-        pcell[ip] = (int32_t) dummy_cell; // pool_cells always addresses the K storage
+        pcell[ip] = split ? (int32_t) pad_base : (int32_t) dummy_cell; // padded pools read a finite row
         for (uint32_t k = 0; k < kpool; ++k) {
             pidx[(size_t) ip*kpool + k] = sentinel;
         }
@@ -962,10 +1169,26 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             }
         }
     };
-    if (pool_mask->type == GGML_TYPE_F16) {
-        fill_mask((ggml_fp16_t *) pool_mask->data);
-    } else {
-        fill_mask((float *) pool_mask->data);
+    if (pool_mask != nullptr) {
+        if (pool_mask->type == GGML_TYPE_F16) {
+            fill_mask((ggml_fp16_t *) pool_mask->data);
+        } else {
+            fill_mask((float *) pool_mask->data);
+        }
+    }
+    if (pool_range != nullptr) {
+        // the same visible range fill_mask writes, as [p0, p1) per token
+        float * range = (float *) pool_range->data;
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            const llama_seq_id s = ubatch->seq_id[i][0];
+            const llama_pos    p = ubatch->pos[i];
+            const uint32_t p0 = seq_pool_start[s];
+            const uint32_t p1 = p0 + (uint32_t) lay.seqs[s].pools.size();
+            const uint32_t nv = by_order ? std::min(p1 - p0, (uint32_t) ((rank[i] + 1)/kpool)) :
+                (uint32_t) (std::upper_bound(pool_end.begin() + p0, pool_end.begin() + p1, p) - (pool_end.begin() + p0));
+            range[2*i + 0] = (float) p0;
+            range[2*i + 1] = (float) (p0 + nv);
+        }
     }
 
     int32_t * tidx = (int32_t *) tail_idxs->data;

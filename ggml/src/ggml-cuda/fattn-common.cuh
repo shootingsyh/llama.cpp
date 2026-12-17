@@ -7,6 +7,9 @@
 #include "vecdotq.cuh"
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <deque>
 
 #define FATTN_KQ_STRIDE       256
 #define HALF_MAX_HALF         __float2half(65504.0f/2) // Use neg. of this instead of -INFINITY to initialize KQ max vals to avoid NaN upon subtraction.
@@ -1305,6 +1308,73 @@ static __global__ void flash_attn_combine_results(
     dst[tid] = fattn_normalize(VKQ_numerator, VKQ_denominator);
 }
 
+// tiered KV diagnostic: LLAMA_KV_TIERED_TIMING=1 event-times launch_fattn (convert + mask scan +
+// kernel + combine) for kv_rows calls, aggregate every 200, to split the decode increment
+// between the fill/scatter and attention itself. baseline kv_rows calls are timed too, so the
+// same env on both sides gives the comparison
+struct tiered_fattn_timing {
+    struct pending { cudaEvent_t start; cudaEvent_t end; int64_t q_tokens; int64_t n_kv_cols; };
+    std::deque<pending> queue;
+    int64_t n_done = 0;
+    int64_t n_reported = 0;
+    double  ms_done = 0;
+    // interval buckets: decode calls have a handful of query tokens, prompt calls hundreds;
+    // the cumulative average over both cannot price either
+    struct bucket { int64_t n = 0; double ms = 0; int64_t q = 0; int64_t cols = 0; };
+    bucket b_decode, b_prompt;
+};
+
+inline tiered_fattn_timing & tiered_fattn_timing_state() {
+    static tiered_fattn_timing t;
+    return t;
+}
+
+inline bool tiered_fattn_timing_enabled() {
+    static const bool enabled = []() {
+        const char * v = getenv("LLAMA_KV_TIERED_TIMING");
+        return v != nullptr && atoi(v) != 0;
+    }();
+    return enabled;
+}
+
+inline void tiered_fattn_timing_poll() {
+    tiered_fattn_timing & t = tiered_fattn_timing_state();
+    while (!t.queue.empty()) {
+        auto & p = t.queue.front();
+        if (cudaEventQuery(p.end) != cudaSuccess) {
+            (void) cudaGetLastError();
+            break;
+        }
+        float ms = 0;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, p.start, p.end));
+        CUDA_CHECK(cudaEventDestroy(p.start));
+        CUDA_CHECK(cudaEventDestroy(p.end));
+        tiered_fattn_timing::bucket & b = p.q_tokens <= 8 ? t.b_decode : t.b_prompt;
+        b.n++;
+        b.ms += ms;
+        b.q += p.q_tokens;
+        b.cols += p.n_kv_cols;
+        t.queue.pop_front();
+        t.n_done++;
+        t.ms_done += ms;
+    }
+    if (t.n_done - t.n_reported >= 200) {
+        t.n_reported = t.n_done;
+        GGML_LOG_INFO("tiered fattn timing: %lld calls, kernel+convert %.2f ms total, %.1f us/call\n",
+                (long long) t.n_done, t.ms_done, 1000.0*t.ms_done/t.n_done);
+        for (int i = 0; i < 2; ++i) {
+            const tiered_fattn_timing::bucket & b = i == 0 ? t.b_decode : t.b_prompt;
+            if (b.n > 0) {
+                GGML_LOG_INFO("tiered fattn timing interval %s: %lld calls, %.1f us/call, %.1f q_tokens/call, %.0f kv_cols/call\n",
+                        i == 0 ? "decode" : "prompt", (long long) b.n, 1000.0*b.ms/b.n,
+                        (double) b.q/b.n, (double) b.cols/b.n);
+            }
+        }
+        t.b_decode = {};
+        t.b_prompt = {};
+    }
+}
+
 template <int DV, int ncols1, int ncols2, typename T_K_stride, typename T_V_stride>
 void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel,
@@ -1345,6 +1415,18 @@ void launch_fattn(
 
     ggml_cuda_pool & pool = ctx.pool();
     cudaStream_t main_stream = ctx.stream();
+
+    cudaEvent_t tiered_ev_start = nullptr;
+    cudaEvent_t tiered_ev_end   = nullptr;
+    if (kv_rows && tiered_fattn_timing_enabled()) {
+        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(main_stream, &capture));
+        if (capture == cudaStreamCaptureStatusNone) {
+            CUDA_CHECK(cudaEventCreate(&tiered_ev_start));
+            CUDA_CHECK(cudaEventCreate(&tiered_ev_end));
+            CUDA_CHECK(cudaEventRecord(tiered_ev_start, main_stream));
+        }
+    }
     const int id  = ggml_cuda_get_device();
     const int cc  = ggml_cuda_info().devices[id].cc;
     const int nsm = ggml_cuda_info().devices[id].nsm;
@@ -1396,7 +1478,23 @@ void launch_fattn(
             const to_fp16_rows_cuda_t to_fp16_rows = rows && (kv_rows || K->ne[3] == 1) && nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12 ?
                 ggml_get_to_fp16_rows_cuda(K->type) : nullptr;
             if (to_fp16_rows) {
-                to_fp16_rows(K_data, K_f16, K->ne[0]*K->ne[2], K->ne[1], rows, n_rows, main_stream);
+                if (kv_rows && K->ne[3] == kv_rows->ne[1] && K->ne[3] > 1) {
+                    // one K slice per list (tiered KV staging): each list indexes its own
+                    // slice, convert all slices in one capped-grid launch (the lists are
+                    // mostly padding, one block per entry dominated prompt processing)
+                    const to_fp16_rows_sliced_cuda_t to_fp16_sliced = ggml_get_to_fp16_rows_sliced_cuda(K->type);
+                    if (to_fp16_sliced) {
+                        to_fp16_sliced(K_data, K_f16, K->ne[0]*K->ne[2], K->ne[1], rows, n_rows, K->ne[3], main_stream);
+                    } else {
+                        const int64_t n_list = n_rows/K->ne[3];
+                        for (int64_t i = 0; i < K->ne[3]; ++i) {
+                            to_fp16_rows(K_data + i*nb13, K_f16 + i*K->ne[0]*K->ne[2]*K->ne[1],
+                                    K->ne[0]*K->ne[2], K->ne[1], rows + i*n_list, n_list, main_stream);
+                        }
+                    }
+                } else {
+                    to_fp16_rows(K_data, K_f16, K->ne[0]*K->ne[2], K->ne[1], rows, n_rows, main_stream);
+                }
             } else {
                 to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(K->type);
                 to_fp16(K_data, K_f16, ggml_nelements(K), main_stream);
@@ -1436,7 +1534,20 @@ void launch_fattn(
                 const to_fp16_rows_cuda_t to_fp16_rows = rows && (kv_rows || V->ne[3] == 1) && nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22 ?
                     ggml_get_to_fp16_rows_cuda(V->type) : nullptr;
                 if (to_fp16_rows) {
-                    to_fp16_rows(V_data, V_f16, V->ne[0]*V->ne[2], V->ne[1], rows, n_rows, main_stream);
+                    if (kv_rows && V->ne[3] == kv_rows->ne[1] && V->ne[3] > 1) {
+                        const to_fp16_rows_sliced_cuda_t to_fp16_sliced = ggml_get_to_fp16_rows_sliced_cuda(V->type);
+                        if (to_fp16_sliced) {
+                            to_fp16_sliced(V_data, V_f16, V->ne[0]*V->ne[2], V->ne[1], rows, n_rows, V->ne[3], main_stream);
+                        } else {
+                            const int64_t n_list = n_rows/V->ne[3];
+                            for (int64_t i = 0; i < V->ne[3]; ++i) {
+                                to_fp16_rows(V_data + i*nb23, V_f16 + i*V->ne[0]*V->ne[2]*V->ne[1],
+                                        V->ne[0]*V->ne[2], V->ne[1], rows + i*n_list, n_list, main_stream);
+                            }
+                        }
+                    } else {
+                        to_fp16_rows(V_data, V_f16, V->ne[0]*V->ne[2], V->ne[1], rows, n_rows, main_stream);
+                    }
                 } else {
                     to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(V->type);
                     to_fp16(V_data, V_f16, ggml_nelements(V), main_stream);
@@ -1498,8 +1609,12 @@ void launch_fattn(
         CUDA_CHECK(cudaGetLastError());
     }
 
-    // K/V are shared by all slices when read through kv_rows
-    if (kv_rows) {
+    // K/V are shared by all slices when read through kv_rows, unless there is one K/V
+    // slice per list (tiered KV staging), where each list indexes its own slice.
+    // both strides are zeroed together, which is only sound because ggml_flash_attn_ext_rows
+    // asserts K->ne[3] == V->ne[3] (no mixed shared/sliced pair can reach here)
+    GGML_ASSERT(!kv_rows || K->ne[3] == V->ne[3]);
+    if (kv_rows && K->ne[3] != kv_rows->ne[1]) {
         nb13 = 0;
         nb23 = 0;
     }
@@ -1693,4 +1808,15 @@ void launch_fattn(
             dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks);
     }
     CUDA_CHECK(cudaGetLastError());
+
+    if (tiered_ev_start != nullptr) {
+        CUDA_CHECK(cudaEventRecord(tiered_ev_end, main_stream));
+        tiered_fattn_timing::pending p;
+        p.start     = tiered_ev_start;
+        p.end       = tiered_ev_end;
+        p.q_tokens  = Q->ne[1]*Q->ne[3];
+        p.n_kv_cols = n_kv_cols;
+        tiered_fattn_timing_state().queue.push_back(p);
+        tiered_fattn_timing_poll();
+    }
 }

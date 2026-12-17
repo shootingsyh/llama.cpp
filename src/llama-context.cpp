@@ -23,6 +23,63 @@
 #include <string>
 #include <unordered_map>
 
+// LLAMA_SEL_OVERLAP=1: record indexer_top_k block sets per layer via cb_eval and
+// report draft-vs-main and main-prev-vs-main-next overlap. Draft MTP layer is il >= n_layer.
+#include <cstdlib>
+#include <mutex>
+#include <unordered_set>
+#include <vector>
+namespace {
+struct sel_overlap_state {
+    std::mutex mu;
+    std::unordered_set<int32_t> draft;                 // last draft selection
+    std::unordered_map<int, std::unordered_set<int32_t>> main_prev;
+    double sum_draft = 0, sum_temporal = 0;
+    int64_t n_draft = 0, n_temporal = 0, n_main_steps = 0;
+};
+sel_overlap_state & sel_overlap() { static sel_overlap_state s; return s; }
+bool sel_overlap_cb(ggml_tensor * t, bool ask, void *) {
+    if (ask) {
+        return strncmp(t->name, "indexer_top_k-", 14) == 0;
+    }
+    if (strncmp(t->name, "indexer_top_k-", 14) != 0 || t->type != GGML_TYPE_I32) {
+        return true;
+    }
+    const int il = atoi(t->name + 14);
+    const int64_t n_top = t->ne[0], n_tok = t->ne[1];
+    if (n_tok > 8 || n_top == 0) {
+        return true; // decode/verify steps only, skip prefill
+    }
+    std::vector<int32_t> buf(n_top*n_tok);
+    ggml_backend_tensor_get(t, buf.data(), 0, buf.size()*sizeof(int32_t));
+    std::unordered_set<int32_t> cur;
+    for (int64_t i = 0; i < n_top; ++i) {
+        cur.insert(buf[(n_tok - 1)*n_top + i]); // last token column
+    }
+    auto & s = sel_overlap();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (il >= 40) { // draft MTP layer (n_layer == 40 for qwen4exp)
+        s.draft = std::move(cur);
+        return true;
+    }
+    auto overlap = [&](const std::unordered_set<int32_t> & a) {
+        int64_t inter = 0;
+        for (int32_t v : cur) { inter += a.count(v) ? 1 : 0; }
+        return (double) inter / (double) cur.size();
+    };
+    if (!s.draft.empty()) { s.sum_draft += overlap(s.draft); s.n_draft++; }
+    auto it = s.main_prev.find(il);
+    if (it != s.main_prev.end()) { s.sum_temporal += overlap(it->second); s.n_temporal++; }
+    s.main_prev[il] = std::move(cur);
+    if (++s.n_main_steps % 1000 == 0 && s.n_draft > 0) {
+        LLAMA_LOG_INFO("sel_overlap: draft->main %.3f (n=%" PRId64 ") main prev->next %.3f (n=%" PRId64 ")\n",
+                s.sum_draft/s.n_draft, s.n_draft,
+                s.n_temporal ? s.sum_temporal/s.n_temporal : 0.0, s.n_temporal);
+    }
+    return true;
+}
+} // namespace
+
 //
 // llama_context
 //
@@ -237,6 +294,9 @@ llama_context::llama_context(
 
     cparams.cb_eval           = params.cb_eval;
     cparams.cb_eval_user_data = params.cb_eval_user_data;
+    if (cparams.cb_eval == nullptr && getenv("LLAMA_SEL_OVERLAP") != nullptr) {
+        cparams.cb_eval = sel_overlap_cb;
+    }
 
     cparams.ctx_other = nullptr;
 
@@ -941,6 +1001,16 @@ void llama_context::sched_reserve() {
                     ggml_backend_buft_name(buft),
                     backend_buf_exp_size[i] / 1024.0 / 1024.0);
         }
+    }
+
+    // full accounting per buffer type, printed on every run so a baseline and a variant
+    // (e.g. tiered KV, which moves context bytes to a host buffer type) compare line by line
+    // against nvidia-smi: whatever the device total does beyond model+context+compute here
+    // is driver-side (WSL2 pinned-host accounting, CUDA context, fragmentation)
+    for (const auto & [buft, data] : memory_breakdown()) {
+        LLAMA_LOG_INFO("%s: memory breakdown %10s: model = %8.2f MiB, context = %8.2f MiB, compute = %8.2f MiB\n",
+                __func__, ggml_backend_buft_name(buft),
+                data.model/1024.0/1024.0, data.context/1024.0/1024.0, data.compute/1024.0/1024.0);
     }
 
     {
@@ -2986,6 +3056,30 @@ uint32_t llama_context::graph_max_nodes() const {
     // models with few tensors per layer (e.g. fused QKV)
     if (cparams.kv_quantized) {
         res += 16u*model.hparams.n_layer_all;
+    }
+
+    // tiered KV stages the selected rows one selection group (8 query tokens) at a time, each
+    // chunk adds a fill and a flash attention call per sparse layer, which the per-tensor
+    // estimate does not cover
+    const char * env_tiered = getenv("LLAMA_KV_TIERED");
+    const char * env_split  = getenv("LLAMA_INDEXER_SPLIT");
+    const bool want_tiered  = env_tiered != nullptr && atoi(env_tiered) != 0;
+    const bool want_split   = env_split  != nullptr && atoi(env_split)  != 0;
+    if ((want_tiered || want_split) && model.arch == LLM_ARCH_QWEN4EXP) {
+        uint32_t n_sparse = 0;
+        for (uint32_t il = 0; il < model.hparams.n_layer_all; ++il) {
+            n_sparse += model.hparams.dsv4_compress_ratios[il] > 0;
+        }
+        if (want_tiered) {
+            const uint32_t n_chunks = (std::min(cparams.n_ctx, cparams.n_ubatch) + 7)/8;
+            res += 32u*n_chunks*std::max(1u, n_sparse);
+        }
+        if (want_split && model.hparams.indexer_kpool > 0) {
+            // a regroup re-pools in chunks of 4096 pools (llama_kv_cache::indexer_pool_chunk),
+            // each chunk adds a gather/pool/scatter chain per sparse layer
+            const uint32_t n_chunks = (cparams.n_ctx/model.hparams.indexer_kpool + 4095)/4096;
+            res += 16u*std::max(1u, n_chunks)*std::max(1u, n_sparse);
+        }
     }
 
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling

@@ -5536,12 +5536,17 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
     // TODO: check if vT can be multiplied by (k*qT)
 
     if (kv_rows) {
-        // k and v are shared by all q slices, kv_rows picks the rows of each slice
+        // kv_rows picks the rows of each q slice. k and v are either shared by all q
+        // slices (ne[3] == 1, the rows index the one shared tensor) or carry one slice
+        // per q slice (ne[3] == q->ne[3], each list indexes its own slice)
         GGML_ASSERT(mask && mask->ne[0] == kv_rows->ne[0]);
         GGML_ASSERT(kv_rows->type == GGML_TYPE_I32 && ggml_is_contiguous(kv_rows));
         GGML_ASSERT(kv_rows->ne[1] == q->ne[3] && kv_rows->ne[2] == 1 && kv_rows->ne[3] == 1);
-        GGML_ASSERT(k->ne[3] == 1);
-        GGML_ASSERT(v->ne[3] == 1);
+        // k and v must agree: both shared (ne[3] == 1) or both sliced (ne[3] == q->ne[3]).
+        // a mixed pair has no defined row indexing, and the CUDA kernel zeroes both slice
+        // strides together when k is shared, which would silently read slice 0 of a sliced v
+        GGML_ASSERT(k->ne[3] == v->ne[3]);
+        GGML_ASSERT(k->ne[3] == 1 || k->ne[3] == q->ne[3]);
     } else {
         GGML_ASSERT(q->ne[3] == k->ne[3]);
         GGML_ASSERT(q->ne[3] == v->ne[3]);

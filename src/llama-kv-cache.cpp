@@ -101,6 +101,113 @@ llama_kv_cache::llama_kv_cache(
 
     const uint32_t n_layer = hparams.n_layer_all;
 
+    // tiered storage: keep the full K/V in pinned host memory and stage only the selected rows on the
+    // device. the staging is shared by the layers and holds 4 selection groups (8 query tokens each)
+    // in separate slices, so one flash attention launch covers 4 groups as 4 streams with one list
+    // per group: joining the lists into one would make every query iterate the other groups' lists
+    // as mask padding, and one group per launch serializes 64 small attentions per prompt ubatch
+    // the indexer cache borrows the MLA shape (no V tensor) and is excluded by is_mla, as is_indexer
+    // is not set by its creator
+    {
+        const char * env_tiered = getenv("LLAMA_KV_TIERED");
+        const bool   want       = env_tiered != nullptr && atoi(env_tiered) != 0;
+
+        // n_stream == 1 stays: selection lists hold stream-local cells and the staging
+        // cache tables are keyed by them, so several streams would alias cells and stage
+        // stream 0 rows for all sequences. globalising the lists changes the shared QSA
+        // selection path, not tiered alone
+        tiered = want && !is_indexer && !hparams.is_mla() && offload && !v_trans && n_stream == 1 && other == nullptr &&
+                 model.arch == LLM_ARCH_QWEN4EXP && hparams.indexer_top_k > 0 && hparams.indexer_kpool > 0;
+
+        if (tiered) {
+            tiered_stg_rows = 4*(8*GGML_PAD(hparams.indexer_top_k + hparams.indexer_kpool - 1, 256) + 1); // 4 slices, +1 sentinel row each
+            // per-layer cache of staged rows: a selection that is already staged is not copied
+            // again, only misses fill. 0 keeps the plain shared staging. the default holds
+            // 4 selections: top_k/kpool blocks of kpool rows each, top_k rows per selection
+            const uint32_t cache_rows_default = hparams.indexer_top_k > 0 && hparams.indexer_kpool > 0 ?
+                    4*hparams.indexer_top_k : 8192;
+            const char * env_cache = getenv("LLAMA_KV_TIERED_CACHE_ROWS");
+            tiered_cache_rows = env_cache != nullptr ? (uint32_t) std::max(0, atoi(env_cache)) : cache_rows_default;
+            // decode-shaped lists resolve set-associatively (4 ways, slot from a hash of
+            // the cell: one tag read instead of the sampled-LRU table chain), grouped
+            // prefill lists keep the sampled-LRU resolve, whose capacity use is better
+            // when the working set far exceeds the slots. needs 4*power-of-two rows
+            const uint32_t sa_sets = tiered_cache_rows/4;
+            tiered_sa = tiered_cache_rows > 0 && tiered_cache_rows % 4 == 0 &&
+                    (sa_sets & (sa_sets - 1)) == 0;
+            if (tiered_cache_rows > 0 && !tiered_sa) {
+                LLAMA_LOG_WARN("%s: tiered cache rows %u is not 4*power-of-two, keeping sampled-LRU resolve on decode lists\n",
+                        __func__, tiered_cache_rows);
+            }
+            LLAMA_LOG_INFO("%s: tiered KV storage on: full K/V in pinned host memory, %u shared staging rows, %u cache rows per layer%s\n",
+                    __func__, tiered_stg_rows, tiered_cache_rows,
+                    tiered_sa ? ", set-associative staging cache (decode lists only)" : "");
+            if (tiered_cache_rows > 0) {
+                // a chunk is 4 groups of 8 tokens, each token selecting at most
+                // indexer_top_k + kpool cells, so its distinct live cells are bounded by
+                // 32*(top_k + kpool). the resolve can stage at most slots + overflow =
+                // 2*cache_rows of them (hits already in slots included); past that the
+                // excess reads the zero sentinel. warn at construction, where the numbers
+                // are known, instead of only counting it at resolve time
+                const uint64_t distinct_max = 32ull*(hparams.indexer_top_k + hparams.indexer_kpool);
+                if (2ull*tiered_cache_rows < distinct_max) {
+                    LLAMA_LOG_WARN("%s: tiered cache rows %u stage at most %u distinct cells per chunk, "
+                            "but a chunk can select up to %llu: excess entries will read the zero sentinel "
+                            "(raise LLAMA_KV_TIERED_CACHE_ROWS)\n",
+                            __func__, tiered_cache_rows, 2*tiered_cache_rows,
+                            (unsigned long long) distinct_max);
+                }
+            }
+        } else if (want && !hparams.is_mla()) {
+            LLAMA_LOG_WARN("%s: LLAMA_KV_TIERED set but not usable here (indexer = %d, offload = %d, v_trans = %d, n_stream = %u, arch = %d), keeping device KV\n",
+                    __func__, (int) is_indexer, (int) offload, (int) v_trans, n_stream, (int) model.arch);
+        }
+    }
+
+    {
+        // indexer split: pooled rows on the device, one per pool slot, raw rows in pinned
+        // host memory. slots are partitioned by stream (unified = one stream, same
+        // numbering); raw rows use global cells, matching the [raw, kv_size, n_stream]
+        // host layout. arch-gated like tiered: is_mla + kpool_row == 2 is a borrowed
+        // shape, not an identity
+        const char * env_split = getenv("LLAMA_INDEXER_SPLIT");
+        const bool   want_split = env_split != nullptr && atoi(env_split) != 0;
+        indexer_split = want_split &&
+                        model.arch == LLM_ARCH_QWEN4EXP &&
+                        hparams.is_mla() && hparams.indexer_kpool > 0 && hparams.indexer_kpool_row == 2 &&
+                        offload && other == nullptr;
+        if (indexer_split) {
+            // check host buffer types before allocating: a layer without one must disable
+            // split as a whole, not fall back alone while the global flag stays on. a
+            // pinned allocation failing later cannot fall back and throws there
+            for (uint32_t il = 0; il < n_layer; ++il) {
+                if (!hparams.has_kv(il) || (filter && !filter(il))) {
+                    continue;
+                }
+                if (ggml_backend_dev_host_buffer_type(model.dev_layer(il)) == nullptr) {
+                    LLAMA_LOG_WARN("%s: layer %u: device %s has no host buffer type, disabling indexer split, "
+                            "keeping the combined indexer cache\n",
+                            __func__, il, ggml_backend_dev_name(model.dev_layer(il)));
+                    indexer_split = false;
+                    break;
+                }
+            }
+        }
+        if (indexer_split) {
+            indexer_pool_slots = kv_size/hparams.indexer_kpool;
+            const uint64_t pool_rows = uint64_t(indexer_pool_slots)*n_stream + indexer_pad_rows;
+            GGML_ASSERT(pool_rows <= INT32_MAX); // pool_cells addresses rows as I32
+            GGML_ASSERT(uint64_t(kv_size)*n_stream <= UINT32_MAX); // global rep cell keys
+            indexer_pool_rows = (uint32_t) pool_rows;
+            LLAMA_LOG_INFO("%s: indexer split on: raw keys in pinned host memory, %u pooled rows per layer on the device "
+                    "(%u slots x %u streams + %u pad)\n",
+                    __func__, indexer_pool_rows, indexer_pool_slots, n_stream, indexer_pad_rows);
+        } else if (want_split && hparams.is_mla()) {
+            LLAMA_LOG_WARN("%s: LLAMA_INDEXER_SPLIT set but not usable here (kpool = %u, row = %u, offload = %d, arch = %d), keeping the combined indexer cache\n",
+                    __func__, hparams.indexer_kpool, hparams.indexer_kpool_row, (int) offload, (int) model.arch);
+        }
+    }
+
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {
         bool operator()(const ggml_backend_buffer_type_t & lhs, const ggml_backend_buffer_type_t & rhs) const {
@@ -114,7 +221,7 @@ llama_kv_cache::llama_kv_cache(
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
             ggml_init_params params = {
-                /*.mem_size   =*/ size_t(2u*(1 + n_stream)*n_layer*ggml_tensor_overhead()),
+                /*.mem_size   =*/ size_t(16u*(1 + n_stream)*n_layer*ggml_tensor_overhead()),
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -130,6 +237,22 @@ llama_kv_cache::llama_kv_cache(
         }
 
         return it->second.get();
+    };
+
+    // tiered host storage gets one context per layer: one pinned allocation for all layers is
+    // close to 2 GiB and can fail on WSL2, falling back to pageable memory the fill op rejects
+    std::vector<std::pair<ggml_backend_buffer_type_t, ggml_context_ptr>> tiered_ctxs;
+    auto ctx_for_tiered_layer = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+        ggml_init_params params = {
+            /*.mem_size   =*/ size_t(4u*(1 + n_stream)*ggml_tensor_overhead()),
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context * ctx = ggml_init(params);
+        if (ctx) {
+            tiered_ctxs.emplace_back(buft, ctx);
+        }
+        return ctx;
     };
 
     GGML_ASSERT(n_stream == 1 || n_stream == n_seq_max);
@@ -179,6 +302,15 @@ llama_kv_cache::llama_kv_cache(
             if (il_share >= 0) {
                 const auto & layer_share = other->layers[other->map_layer_ids[il_share]];
 
+                // a copied tiered/split layer would alias the source cache's staging,
+                // cache state and host tensors while this cache's tiered/split globals
+                // (cache rows, staging rows, pool rows) are all zero: writes through it
+                // would not update the source staging cache and reads would take shapes
+                // this cache never allocated. fail closed instead of aliasing
+                if (layer_share.tiered || layer_share.split) {
+                    throw std::runtime_error("tiered KV / indexer split layers cannot be shared with another cache (draft/speculative sharing)");
+                }
+
                 LLAMA_LOG_WARN("%s: layer %3d: sharing with layer %d. k = %p, v = %p\n", __func__, il, il_share,
                         layer_share.k->data, layer_share.v->data);
 
@@ -211,18 +343,37 @@ llama_kv_cache::llama_kv_cache(
 
         const char * dev_name = "CPU";
 
-        ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
+        ggml_backend_buffer_type_t buft      = ggml_backend_cpu_buffer_type();
+        ggml_backend_buffer_type_t buft_host = nullptr;
 
         if (offload) {
             auto * dev = model.dev_layer(il);
             buft = ggml_backend_dev_buffer_type(dev);
 
             dev_name = ggml_backend_dev_name(dev);
+
+            // the fill op reads the host rows at their host address, so the device must map host memory.
+            // a meta device forwards the host buffer type of its simple devices, so do not filter by type
+            if (tiered || indexer_split) {
+                buft_host = ggml_backend_dev_host_buffer_type(dev);
+                if (buft_host == nullptr) {
+                    LLAMA_LOG_WARN("%s: layer %3d: device %s (type %d) has no host buffer type, keeping device KV\n",
+                            __func__, il, dev_name, (int) ggml_backend_dev_type(dev));
+                }
+            }
         }
+
+        // is_tiered() reports this per layer, so a layer without host storage never takes the fill path
+        const bool layer_tiered = tiered && buft_host != nullptr;
+        const bool layer_split  = indexer_split && buft_host != nullptr;
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
 
-        ggml_context * ctx = ctx_for_buft(buft);
+        if (layer_tiered && tiered_buft_host == nullptr) {
+            tiered_buft_host = buft_host;
+        }
+
+        ggml_context * ctx = (layer_tiered || layer_split) ? ctx_for_tiered_layer(buft_host) : ctx_for_buft(buft);
         if (!ctx) {
             throw std::runtime_error("failed to create ggml context for kv cache");
         }
@@ -230,23 +381,99 @@ llama_kv_cache::llama_kv_cache(
         const bool has_k = true;
         const bool has_v = !is_mla;
 
-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
+        const uint32_t n_embd_k_alloc = layer_split ? n_embd_k_gqa/2 : n_embd_k_gqa;
+        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_alloc, kv_size, n_stream) : nullptr;
         ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
 
+        ggml_tensor * k_stg = nullptr;
+        ggml_tensor * v_stg = nullptr;
+        ggml_tensor * cache_slot_of_cell = nullptr;
+        ggml_tensor * cache_cell_of_slot = nullptr;
+        ggml_tensor * cache_age          = nullptr;
+        ggml_tensor * cache_clock        = nullptr;
+
+        if (layer_split) {
+            // pooled rows on the device, one per pool slot plus pad rows. kept in k_stg so the
+            // scatter/fill placement dep and the pinned-fallback check below apply as for tiered
+            ggml_context * ctx_dev = ctx_for_buft(buft);
+            if (!ctx_dev) {
+                throw std::runtime_error("failed to create ggml context for indexer pooled rows");
+            }
+            k_stg = ggml_new_tensor_2d(ctx_dev, type_k, n_embd_k_gqa/2, indexer_pool_rows);
+            ggml_format_name(k_stg, "cache_%sk_pooled_l%d", name_tag, il);
+            if (tiered_k_stg == nullptr) {
+                tiered_k_stg = k_stg;
+            }
+            if (tiered_buft_host == nullptr) {
+                tiered_buft_host = buft_host;
+            }
+        } else if (layer_tiered && tiered_cache_rows > 0) {
+            // one cache per layer: row 0 is the zero sentinel flash attention reads for the
+            // negative padding entries, rows 1..cache_rows are the slots, and as many rows
+            // again are overflow staging for the distinct cells of one chunk past the slots
+            // (a chunk pins its slots, so it can need more rows than the cache holds).
+            // the buffer is cleared on allocation and nothing writes row 0
+            ggml_context * ctx_dev = ctx_for_buft(buft);
+            if (!ctx_dev) {
+                throw std::runtime_error("failed to create ggml context for kv cache staging");
+            }
+            const int64_t n_rows = 1 + 2*(int64_t) tiered_cache_rows;
+            k_stg = ggml_new_tensor_2d(ctx_dev, type_k, n_embd_k_gqa, n_rows);
+            v_stg = ggml_new_tensor_2d(ctx_dev, type_v, n_embd_v_gqa, n_rows);
+            ggml_format_name(k_stg, "cache_%sk_stg_l%d", name_tag, il);
+            ggml_format_name(v_stg, "cache_%sv_stg_l%d", name_tag, il);
+
+            cache_slot_of_cell = ggml_new_tensor_1d(ctx_dev, GGML_TYPE_I32, kv_size);
+            cache_cell_of_slot = ggml_new_tensor_1d(ctx_dev, GGML_TYPE_I32, tiered_cache_rows);
+            cache_age          = ggml_new_tensor_1d(ctx_dev, GGML_TYPE_I32, tiered_cache_rows);
+            cache_clock        = ggml_new_tensor_1d(ctx_dev, GGML_TYPE_I32, 8);
+            ggml_format_name(cache_slot_of_cell, "cache_%stiered_slot_of_cell_l%d", name_tag, il);
+            ggml_format_name(cache_cell_of_slot, "cache_%stiered_cell_of_slot_l%d", name_tag, il);
+            ggml_format_name(cache_age,          "cache_%stiered_age_l%d",          name_tag, il);
+            ggml_format_name(cache_clock,        "cache_%stiered_clock_l%d",        name_tag, il);
+
+            if (tiered_k_stg == nullptr) {
+                tiered_k_stg = k_stg;
+                tiered_v_stg = v_stg;
+            }
+        } else if (layer_tiered) {
+            // the layers attend one after another, so they share one staging pair
+            if (tiered_k_stg == nullptr) {
+                ggml_context * ctx_dev = ctx_for_buft(buft);
+                if (!ctx_dev) {
+                    throw std::runtime_error("failed to create ggml context for kv cache staging");
+                }
+
+                // each slice starts with a zero sentinel row flash attention reads for the
+                // negative padding entries, live entries stage after it (cache_fill_rows2).
+                // the buffer is cleared on allocation and the fill never writes a sentinel
+                tiered_k_stg = ggml_new_tensor_2d(ctx_dev, type_k, n_embd_k_gqa, tiered_stg_rows);
+                tiered_v_stg = ggml_new_tensor_2d(ctx_dev, type_v, n_embd_v_gqa, tiered_stg_rows);
+
+                ggml_format_name(tiered_k_stg, "cache_%sk_stg", name_tag);
+                ggml_format_name(tiered_v_stg, "cache_%sv_stg", name_tag);
+            }
+            GGML_ASSERT(tiered_k_stg->ne[0] == n_embd_k_gqa && tiered_v_stg->ne[0] == n_embd_v_gqa);
+
+            k_stg = tiered_k_stg;
+            v_stg = tiered_v_stg;
+        }
+
         std::vector<ggml_tensor *> k_stream;
         std::vector<ggml_tensor *> v_stream;
 
         for (uint32_t s = 0; s < n_stream; ++s) {
-            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
+            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_alloc, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
             v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
         }
 
         map_layer_ids[il] = layers.size();
 
-        layers.push_back({ il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream, });
+        layers.push_back({ il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream, nullptr, nullptr, k_stg, v_stg,
+                cache_slot_of_cell, cache_cell_of_slot, cache_age, cache_clock, layer_tiered, layer_split });
     }
 
     if (reuse) {
@@ -279,6 +506,53 @@ llama_kv_cache::llama_kv_cache(
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
     }
+    for (auto & [buft, ctx] : tiered_ctxs) {
+        ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache tiered host");
+
+        LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+    }
+
+    if (tiered_k_stg != nullptr) {
+        // the fill/scatter ops are CUDA-only and their in-place results follow the staging buffer:
+        // mark it as weights so the scheduler assigns them to the device backend in pass 1 instead
+        // of leaving them to expansion, which can strand them on the CPU backend. also in the
+        // no_alloc (--fit) probe, on its dummy buffer, so the probe graph places the ops on
+        // the same backend and measures the same compute buffer as the real context
+        ggml_backend_buffer_set_usage(tiered_k_stg->buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    }
+    if (tiered_k_stg != nullptr && !ctxs_bufs.no_alloc) {
+
+        // a failed pinned allocation falls back to pageable memory, which the fill/scatter ops
+        // reject in supports_op and the scheduler then aborts on an unassignable node: detect the
+        // fallback here and keep the host KV on the slow but correct set_rows path instead
+        for (auto & layer : layers) {
+            if ((layer.tiered || layer.split) && ggml_backend_buffer_get_type(layer.k->buffer) != tiered_buft_host) {
+                LLAMA_LOG_WARN("%s: layer %3d: host KV buffer is %s, not pinned host memory, disabling tiered storage\n",
+                        __func__, layer.il, ggml_backend_buffer_name(layer.k->buffer));
+                for (auto & l : layers) {
+                    l.k_stg = nullptr;
+                    l.v_stg = nullptr;
+                    l.cache_slot_of_cell = nullptr;
+                    l.cache_cell_of_slot = nullptr;
+                    l.cache_age          = nullptr;
+                    l.cache_clock        = nullptr;
+                    l.tiered = false;
+                    l.split  = false;
+                }
+                tiered = false;
+                tiered_cache_rows = 0;
+                // the staging buffers stay allocated (and in the memory breakdown) but
+                // nothing references them now; dropping the pointers keeps the accounting
+                // below from reporting a tiered layout that was just disabled
+                tiered_k_stg = nullptr;
+                tiered_v_stg = nullptr;
+                if (indexer_split) {
+                    throw std::runtime_error("indexer split needs pinned host memory for the raw keys");
+                }
+                break;
+            }
+        }
+    }
 
     {
         const size_t memory_size_k = size_k_bytes();
@@ -288,6 +562,81 @@ llama_kv_cache::llama_kv_cache(
                 (float)(memory_size_k + memory_size_v) / (1024.0f * 1024.0f), kv_size, (int) layers.size(), n_seq_max, n_stream,
                 ggml_type_name(type_k), (float)memory_size_k / (1024.0f * 1024.0f),
                 ggml_type_name(type_v), (float)memory_size_v / (1024.0f * 1024.0f));
+    }
+
+    // diagnostic: LLAMA_KV_TIERED_PINNED_PROBE_MB=N leaks N MiB of pinned host memory once,
+    // with or without tiered storage, to check whether nvidia-smi counts pinned allocations
+    // as device memory (WSL2): run the baseline with and without and compare its total, and
+    // against LLAMA_KV_TIERED_PINNED_PROBE_MB with a pageable allocation of the same size
+    // (LLAMA_KV_TIERED_PINNED_PROBE_PAGEABLE=1)
+    if (const char * env_probe = getenv("LLAMA_KV_TIERED_PINNED_PROBE_MB")) {
+        static ggml_backend_buffer_t probe_buf = nullptr;
+        static void *                probe_pageable = nullptr;
+        const int64_t probe_mb = atoll(env_probe);
+        const bool pageable = getenv("LLAMA_KV_TIERED_PINNED_PROBE_PAGEABLE") != nullptr;
+        if (probe_mb > 0 && probe_buf == nullptr && probe_pageable == nullptr) {
+            if (pageable) {
+                probe_pageable = malloc(probe_mb*1024*1024);
+                if (probe_pageable != nullptr) {
+                    memset(probe_pageable, 1, probe_mb*1024*1024); // touch every page
+                }
+                LLAMA_LOG_WARN("%s: pinned probe: %lld MiB pageable at %p\n", __func__,
+                        (long long) probe_mb, probe_pageable);
+            } else {
+                ggml_backend_buffer_type_t buft_probe = tiered_buft_host;
+                if (buft_probe == nullptr && offload) {
+                    buft_probe = ggml_backend_dev_host_buffer_type(model.dev_layer(0));
+                }
+                if (buft_probe != nullptr) {
+                    probe_buf = ggml_backend_buft_alloc_buffer(buft_probe, probe_mb*1024*1024);
+                    LLAMA_LOG_WARN("%s: pinned probe: %lld MiB pinned host (%s) at %p\n", __func__,
+                            (long long) probe_mb, ggml_backend_buft_name(buft_probe),
+                            probe_buf ? ggml_backend_buffer_get_base(probe_buf) : nullptr);
+                }
+            }
+        }
+    }
+
+    if (tiered_cache_rows > 0 && !ctxs_bufs.no_alloc) {
+        // the state buffers are cleared on allocation, which is generation 0 with no slots
+        // taken: publish generation 1 so the encoded entries of a later invalidation differ
+        for (auto & layer : layers) {
+            if (layer.cache_clock != nullptr) {
+                const int32_t gen = (int32_t) tiered_cache_gen;
+                ggml_backend_tensor_set(layer.cache_clock, &gen, 5*sizeof(int32_t), sizeof(gen));
+            }
+        }
+    }
+
+    if (tiered_k_stg != nullptr) {
+        // the accounting to compare against nvidia-smi and the compute buffer log: if the device
+        // total does not drop by roughly host minus staging, the difference is in the compute
+        // buffer or the driver counting pinned host memory as device memory (WSL2)
+        const void * host_ptr = nullptr;
+        for (const auto & layer : layers) {
+            if (layer.tiered || layer.split) {
+                host_ptr = layer.k->data;
+                break;
+            }
+        }
+        size_t staging_bytes = 0;
+        for (const auto & layer : layers) {
+            if ((layer.tiered || layer.split) && (tiered_cache_rows > 0 || indexer_split || layer.k_stg == tiered_k_stg)) {
+                // indexer split layers have no v_stg: k_stg holds the pooled rows
+                staging_bytes += ggml_nbytes(layer.k_stg) + (layer.v_stg ? ggml_nbytes(layer.v_stg) : 0);
+                if (tiered_cache_rows == 0 && !indexer_split) {
+                    break; // shared staging, count it once
+                }
+            }
+        }
+        LLAMA_LOG_INFO("%s: tiered KV buffer size = %.2f MiB in pinned host memory (%s at %p), %.2f MiB device staging buffer size (%u rows, %u cache rows/layer)\n", __func__,
+                (size_k_bytes() + size_v_bytes())/1024.0/1024.0,
+                tiered_buft_host ? ggml_backend_buft_name(tiered_buft_host) : "none", host_ptr,
+                staging_bytes/1024.0/1024.0, tiered_stg_rows, tiered_cache_rows);
+        for (const auto & [buft, size] : ctxs_bufs.memory_breakdown()) {
+            LLAMA_LOG_INFO("%s: tiered KV memory breakdown: %10s buffer size = %8.2f MiB\n", __func__,
+                    ggml_backend_buft_name(buft), size/1024.0/1024.0);
+        }
     }
 
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
@@ -387,7 +736,12 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
                 continue;
             }
 
-            const auto buft = ggml_backend_buffer_get_type(cache->buffer);
+            // tiered/split layers keep the cache in host memory, but the rotation runs on the
+            // device: a host rotation matrix would strand its mul_mat on the CPU backend and
+            // split the graph at every layer
+            const auto buft = (layer.tiered || layer.split) && layer.k_stg != nullptr
+                ? ggml_backend_buffer_get_type(layer.k_stg->buffer)
+                : ggml_backend_buffer_get_type(cache->buffer);
             auto & ctx = ctx_map[buft];
             if (!ctx) {
                 ggml_init_params params = { 2*layers.size()*ggml_tensor_overhead(), nullptr, true };
@@ -421,6 +775,38 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
     }
 }
 
+void llama_kv_cache::tiered_cache_invalidate() {
+    if (tiered_cache_rows == 0) {
+        return;
+    }
+    // the encoded slot/cell entries carry the generation, so one word per layer drops the
+    // whole cache without clearing the tables. the write is synchronous, which also orders
+    // it against the resolves of the graphs computed so far
+    tiered_cache_gen++;
+    // entries are gen*(rows + 1) + index + 1, rows = cache_rows or kv_size. with
+    // M = max(kv_size, cache_rows) + 1 the largest entry is (gen + 1)*M - 1, which fits
+    // int32 iff gen <= 2^31/M - 1 = gen_max (gen == gen_max is safe). past it, zero the
+    // tables and start over
+    const uint64_t mult    = uint64_t(std::max(get_size(), tiered_cache_rows)) + 1;
+    const uint32_t gen_max = (uint32_t) ((uint64_t(INT32_MAX) + 1)/mult - 1);
+    const bool wrap = tiered_cache_gen > gen_max;
+    if (wrap) {
+        tiered_cache_gen = 1;
+    }
+    for (auto & layer : layers) {
+        if (layer.cache_clock != nullptr && layer.cache_clock->data != nullptr) {
+            if (wrap) {
+                const std::vector<int32_t> zeros(get_size(), 0);
+                ggml_backend_tensor_set(layer.cache_slot_of_cell, zeros.data(), 0, zeros.size()*sizeof(int32_t));
+                ggml_backend_tensor_set(layer.cache_cell_of_slot, zeros.data(), 0, tiered_cache_rows*sizeof(int32_t));
+                ggml_backend_tensor_set(layer.cache_age,          zeros.data(), 0, tiered_cache_rows*sizeof(int32_t));
+            }
+            const int32_t gen = (int32_t) tiered_cache_gen;
+            ggml_backend_tensor_set(layer.cache_clock, &gen, 5*sizeof(int32_t), sizeof(gen));
+        }
+    }
+}
+
 void llama_kv_cache::clear(bool data) {
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
@@ -432,9 +818,12 @@ void llama_kv_cache::clear(bool data) {
             ggml_backend_buffer_clear(buf.get(), 0);
         }
     }
+
+    tiered_cache_invalidate();
 }
 
 bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    tiered_cache_invalidate();
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return true;
@@ -492,6 +881,7 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 }
 
 void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+    tiered_cache_invalidate();
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -584,6 +974,7 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
 }
 
 void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
+    tiered_cache_invalidate();
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -611,6 +1002,7 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
 }
 
 void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
+    tiered_cache_invalidate();
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -661,6 +1053,7 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
 }
 
 void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
+    tiered_cache_invalidate();
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -889,6 +1282,8 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
     }
 
     if (do_shift) {
+        tiered_cache_invalidate();
+
         if (!get_can_shift()) {
             GGML_ABORT("The current KV cache / model configuration does not support K-shift");
         }
@@ -1301,6 +1696,201 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
     return layers[ikv].k;
 }
 
+ggml_tensor * llama_kv_cache::get_pooled_storage(int32_t il) const {
+    const int32_t ikv = map_layer_ids.at(il);
+    GGML_ASSERT(indexer_split && layers[ikv].split && layers[ikv].k_stg != nullptr);
+    return layers[ikv].k_stg;
+}
+
+// gather raw indexer rows from pinned host memory into a device staging tensor, then convert:
+// the fill rewrites the list to staging rows, so the get_rows after it follows the copy.
+// identity mode copies the same rows to a second dst, here the staging itself a second time
+ggml_tensor * llama_kv_cache::build_indexer_raw_gather(ggml_context * ctx, ggml_tensor * idxs, int32_t il) const {
+    const int32_t ikv = map_layer_ids.at(il);
+    const auto & layer = layers[ikv];
+    GGML_ASSERT(indexer_split && layer.split && layer.k_stg != nullptr);
+    GGML_ASSERT(idxs->type == GGML_TYPE_I32 && ggml_is_contiguous(idxs));
+
+    const int64_t n = ggml_nelements(idxs);
+    if (layer.k->type == GGML_TYPE_Q8_0 && layer.k->ne[0] == 128) {
+        // mode 3: single-dst fill dequantizes q8_0 raw rows straight to F32 staging in
+        // list order, so a view replaces the get_rows convert (one kernel per layer-step
+        // instead of fill + get_rows, and no second-dst duplicate copy)
+        ggml_tensor * stg = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, n + 1);
+        ggml_tensor * list = ggml_cont(ctx, ggml_reshape_1d(ctx, idxs, n));
+        ggml_tensor * args[1] = { list };
+        ggml_tensor * fill = ggml_custom_inplace(ctx, stg, args, 1, nullptr, 1,
+                const_cast<char *>("ggml_internal_cache_fill"));
+        const int64_t addr = (intptr_t) layer.k->data;
+        memcpy(&fill->op_params[GGML_INTERNAL_OP_PARAMS], &addr, sizeof(addr));
+        fill->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 1; // rows are dimension 1
+        fill->op_params[GGML_INTERNAL_OP_PARAMS + 5] = 3; // single dst, dequant to F32
+        fill->op_params[GGML_INTERNAL_OP_PARAMS + 6] = (int32_t) n;
+        // staging rows 1..n hold the gathered rows in list order
+        return ggml_view_2d(ctx, fill, 128, n, fill->nb[1], fill->nb[1]);
+    }
+    ggml_tensor * stg = ggml_new_tensor_2d(ctx, layer.k->type, layer.k->ne[0], n + 1);
+    ggml_tensor * list = ggml_cont(ctx, ggml_reshape_1d(ctx, idxs, n));
+
+    ggml_tensor * args[2] = { stg, stg };
+    ggml_tensor * fill = ggml_custom_inplace(ctx, list, args, 2, nullptr, 1,
+            const_cast<char *>("ggml_internal_cache_fill"));
+    const int64_t addr = (intptr_t) layer.k->data;
+    memcpy(&fill->op_params[GGML_INTERNAL_OP_PARAMS],     &addr, sizeof(addr));
+    fill->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 1; // rows are dimension 1
+    memcpy(&fill->op_params[GGML_INTERNAL_OP_PARAMS + 3], &addr, sizeof(addr));
+    fill->op_params[GGML_INTERNAL_OP_PARAMS + 5] = 1; // identity dst rows
+    fill->op_params[GGML_INTERNAL_OP_PARAMS + 6] = (int32_t) n; // one slice
+
+    return ggml_get_rows(ctx, stg, fill);
+}
+
+bool llama_kv_cache::is_tiered(int32_t il) const {
+    const auto it = map_layer_ids.find(il);
+    // explicit flag plus v_stg: a split layer has k_stg (pooled rows) and no v_stg and
+    // must never take the tiered fill path
+    return it != map_layer_ids.end() && layers[it->second].tiered && layers[it->second].v_stg != nullptr;
+}
+
+ggml_tensor * llama_kv_cache::get_k_tiered(ggml_context * ctx, int32_t il, int64_t n_res, int64_t n_chunk) const {
+    const int32_t ikv = map_layer_ids.at(il);
+
+    auto * k_stg = layers[ikv].k_stg;
+    GGML_ASSERT(k_stg != nullptr);
+
+    if (tiered_cache_rows > 0) {
+        // the layer cache as one stream: sentinel, slots, overflow. the row list holds
+        // absolute rows of it, shared by the groups of the chunk
+        GGML_UNUSED(n_res);
+        GGML_UNUSED(n_chunk);
+        return ggml_view_4d(ctx, k_stg,
+                hparams.n_embd_head_k(il), hparams.n_head_kv(il), k_stg->ne[1], 1,
+                ggml_row_size(k_stg->type, hparams.n_embd_head_k(il)),
+                ggml_row_size(k_stg->type, k_stg->ne[0]),
+                ggml_row_size(k_stg->type, k_stg->ne[0]*k_stg->ne[1]),
+                0);
+    }
+    GGML_ASSERT(n_chunk*(n_res + 1) <= tiered_stg_rows);
+    // one slice per group in dim 3, +1 row per slice for the zero sentinel
+    return ggml_view_4d(ctx, k_stg,
+            hparams.n_embd_head_k(il), hparams.n_head_kv(il), n_res + 1, n_chunk,
+            ggml_row_size(k_stg->type, hparams.n_embd_head_k(il)),
+            ggml_row_size(k_stg->type, k_stg->ne[0]),
+            ggml_row_size(k_stg->type, k_stg->ne[0]*(n_res + 1)),
+            0);
+}
+
+ggml_tensor * llama_kv_cache::get_v_tiered(ggml_context * ctx, int32_t il, int64_t n_res, int64_t n_chunk) const {
+    const int32_t ikv = map_layer_ids.at(il);
+
+    auto * v_stg = layers[ikv].v_stg;
+    GGML_ASSERT(v_stg != nullptr && !v_trans);
+
+    if (tiered_cache_rows > 0) {
+        GGML_UNUSED(n_res);
+        GGML_UNUSED(n_chunk);
+        return ggml_view_4d(ctx, v_stg,
+                hparams.n_embd_head_v(il), hparams.n_head_kv(il), v_stg->ne[1], 1,
+                ggml_row_size(v_stg->type, hparams.n_embd_head_v(il)),
+                ggml_row_size(v_stg->type, v_stg->ne[0]),
+                ggml_row_size(v_stg->type, v_stg->ne[0]*v_stg->ne[1]),
+                0);
+    }
+    GGML_ASSERT(n_chunk*(n_res + 1) <= tiered_stg_rows);
+    return ggml_view_4d(ctx, v_stg,
+            hparams.n_embd_head_v(il), hparams.n_head_kv(il), n_res + 1, n_chunk,
+            ggml_row_size(v_stg->type, hparams.n_embd_head_v(il)),
+            ggml_row_size(v_stg->type, v_stg->ne[0]),
+            ggml_row_size(v_stg->type, v_stg->ne[0]*(n_res + 1)),
+            0);
+}
+
+ggml_tensor * llama_kv_cache::build_tiered_fill(ggml_context * ctx, ggml_tensor * sel_rows, int32_t il,
+        ggml_tensor ** deps, int n_deps) const {
+    const int32_t ikv = map_layer_ids.at(il);
+    const auto & layer = layers[ikv];
+
+    GGML_ASSERT(layer.tiered && layer.k_stg != nullptr && layer.v_stg != nullptr);
+    GGML_ASSERT(sel_rows->type == GGML_TYPE_I32);
+    GGML_ASSERT(n_deps >= 0 && n_deps <= 4);
+
+    const int64_t n_res   = sel_rows->ne[0];
+    const int64_t n_group = sel_rows->ne[1];
+    const int64_t n       = n_res*n_group;
+
+    if (tiered_cache_rows > 0) {
+        // resolve the list against the layer cache on the device: hits keep their slot, a
+        // miss takes a slot (evicting the sampled oldest unpinned one) or an overflow row
+        // when the chunk pins every slot, and only the misses are copied from host memory.
+        // the resolve rewrites the list in place to absolute cache rows, -1 stays padding,
+        // and writes the (dst row, host row) miss pairs the fill then copies
+        GGML_ASSERT(ggml_is_contiguous(sel_rows));
+        GGML_ASSERT(layer.cache_slot_of_cell != nullptr);
+
+        ggml_tensor * misses = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n, 2);
+
+        ggml_tensor * rargs[9] = { misses, layer.cache_slot_of_cell, layer.cache_cell_of_slot,
+                layer.cache_age, layer.cache_clock, layer.k_stg, nullptr, nullptr, nullptr };
+        for (int i = 0; i < n_deps; ++i) {
+            rargs[6 + i] = deps[i];
+        }
+        ggml_tensor * rows = ggml_custom_inplace(ctx, sel_rows, rargs, 6 + n_deps, nullptr, 1,
+                const_cast<char *>("ggml_internal_cache_resolve"));
+        rows->op_params[GGML_INTERNAL_OP_PARAMS + 0] = (int32_t) tiered_cache_rows;
+        rows->op_params[GGML_INTERNAL_OP_PARAMS + 1] = (int32_t) layer.cache_slot_of_cell->ne[0]; // kv_size
+        // decode-shaped lists (ungrouped, one padded selection per token) resolve
+        // set-associatively; grouped prefill lists keep the sampled-LRU resolve. the
+        // SA claim maintains slot_of_cell, so both resolves share one consistent set
+        // of tables and switching per list shape needs no invalidation
+        const int64_t n_res_decode = GGML_PAD(hparams.indexer_top_k + hparams.indexer_kpool - 1, 256);
+        rows->op_params[GGML_INTERNAL_OP_PARAMS + 2] = tiered_sa && n_res == n_res_decode ? 1 : 0;
+
+        // the fill copies the misses into the cache rows the resolve picked, in place on
+        // the row list so that attention, which reads the list, follows the copy
+        ggml_tensor * fargs[4] = { misses, layer.k_stg, layer.v_stg, layer.cache_clock };
+        ggml_tensor * fill = ggml_custom_inplace(ctx, rows, fargs, 4, nullptr, 1,
+                const_cast<char *>("ggml_internal_cache_fill"));
+        const int64_t addr_k = (intptr_t) layer.k->data;
+        const int64_t addr_v = (intptr_t) layer.v->data;
+        memcpy(&fill->op_params[GGML_INTERNAL_OP_PARAMS],     &addr_k, sizeof(addr_k));
+        fill->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 1; // the cache rows are dimension 1
+        memcpy(&fill->op_params[GGML_INTERNAL_OP_PARAMS + 3], &addr_v, sizeof(addr_v));
+        fill->op_params[GGML_INTERNAL_OP_PARAMS + 5] = 2; // miss pairs in src[1], count in the clock
+
+        return ggml_view_2d(ctx, fill, n_res, n_group, n_res*sizeof(int32_t), 0);
+    }
+
+    GGML_ASSERT(n + n_group <= tiered_stg_rows); // one sentinel row per group slice
+
+    // one fill for K and V: the list is just the host rows in staging order (the staging row is
+    // the list position), so no identity column has to be built per chunk. the host tensors are
+    // not graph inputs, the scheduler would copy them whole: the fill op takes the host addresses
+    // in its params and reads the rows itself (ggml_internal_cache_fill, as in the MoE cache).
+    // deps are graph edges only, for work the fill must follow but does not read: the cache
+    // writes of this layer and the previous attention over the shared staging
+    // the caller hands over a private cont of this chunk's list, see build_attn_qsa for why
+    // the chunks do not share one cont of the whole list
+    GGML_ASSERT(ggml_is_contiguous(sel_rows));
+    ggml_tensor * fills = ggml_reshape_2d(ctx, sel_rows, n, 1);
+
+    ggml_tensor * args[6] = { layer.k_stg, layer.v_stg, nullptr, nullptr, nullptr, nullptr };
+    for (int i = 0; i < n_deps; ++i) {
+        args[2 + i] = deps[i];
+    }
+    ggml_tensor * res = ggml_custom_inplace(ctx, fills, args, 2 + n_deps, nullptr, 1,
+            const_cast<char *>("ggml_internal_cache_fill"));
+    const int64_t addr_k = (intptr_t) layer.k->data;
+    const int64_t addr_v = (intptr_t) layer.v->data;
+    memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS],     &addr_k, sizeof(addr_k));
+    res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 1; // the cache rows are dimension 1
+    memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS + 3], &addr_v, sizeof(addr_v));
+    res->op_params[GGML_INTERNAL_OP_PARAMS + 5] = 1; // identity dst rows, second host/dst pair in src[2]
+    res->op_params[GGML_INTERNAL_OP_PARAMS + 6] = (int32_t) n_res; // list length per staging slice
+
+    // live entries come back as rows 1..n_res of their group slice, padding stays -1
+    return ggml_view_2d(ctx, res, n_res, n_group, n_res*sizeof(int32_t), 0);
+}
+
 const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
 
@@ -1494,6 +2084,84 @@ ggml_tensor * llama_kv_cache::get_v_scale(int32_t il) const {
     return layers[ikv].v_scale;
 }
 
+// tiered write of new rows into the host cache, see ggml_internal_cache_scatter
+// cur must already be in the cache type: the scatter copies raw rows, unlike set_rows it does not convert
+// stg is an ordering/placement dep only: it pins the CUDA-only op to the device backend (see the
+// weights usage on the staging buffer), the scatter does not read it
+// with the staging cache the scatter also writes the device slot of a cell that is staged,
+// so the cached row never goes stale when a cell is overwritten. the cache state tensors
+// follow the placement dep: slot_of_cell, clock, k cache, v cache (null without the cache)
+struct tiered_cache_state {
+    ggml_tensor * slot_of_cell = nullptr;
+    ggml_tensor * clock        = nullptr;
+    ggml_tensor * k_stg        = nullptr;
+    ggml_tensor * v_stg        = nullptr;
+    int32_t       cache_rows   = 0;
+};
+// both resolves maintain slot_of_cell, so the scatter always finds the staged slot
+// through it, whichever resolve placed the row
+
+static ggml_tensor * build_tiered_scatter(ggml_context * ctx, ggml_tensor * cur, ggml_tensor * idxs, ggml_tensor * host, ggml_tensor * stg,
+        const tiered_cache_state & cache = {}, bool quant_q8_0 = false) {
+    ggml_tensor * args[] = { idxs, stg, cache.slot_of_cell, cache.clock, cache.k_stg, cache.v_stg };
+    const int n_args = cache.slot_of_cell != nullptr ? 6 : 2;
+    ggml_tensor * res = ggml_custom_inplace(ctx, cur, args, n_args, nullptr, 1,
+            const_cast<char *>("ggml_internal_cache_scatter"));
+    const int64_t addr = (intptr_t) host->data;
+    memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], &addr, sizeof(addr));
+    if (cache.slot_of_cell != nullptr) {
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 5] = cache.cache_rows; // update the staged slot
+    }
+    if (quant_q8_0) {
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 6] = 1; // F32 rows in, q8_0 host rows out
+    }
+    return res;
+}
+
+// K and V in one scatter launch: same idxs, second host address in the params, v rows as src[2]
+static ggml_tensor * build_tiered_scatter2(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * v_cur,
+        ggml_tensor * idxs, ggml_tensor * host_k, ggml_tensor * host_v, ggml_tensor * stg,
+        const tiered_cache_state & cache = {}) {
+    ggml_tensor * args[] = { idxs, v_cur, stg, cache.slot_of_cell, cache.clock, cache.k_stg, cache.v_stg };
+    const int n_args = cache.slot_of_cell != nullptr ? 7 : 3;
+    ggml_tensor * res = ggml_custom_inplace(ctx, k_cur, args, n_args, nullptr, 1,
+            const_cast<char *>("ggml_internal_cache_scatter"));
+    const int64_t addr_k = (intptr_t) host_k->data;
+    const int64_t addr_v = (intptr_t) host_v->data;
+    memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS],     &addr_k, sizeof(addr_k));
+    memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS + 2], &addr_v, sizeof(addr_v));
+    res->op_params[GGML_INTERNAL_OP_PARAMS + 4] = 1; // second src/host pair
+    if (cache.slot_of_cell != nullptr) {
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 5] = cache.cache_rows; // update the staged slots
+    }
+    return res;
+}
+
+ggml_tensor * llama_kv_cache::cpy_kv_tiered(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * v_cur,
+        ggml_tensor * idxs, int32_t il) const {
+    const int32_t ikv = map_layer_ids.at(il);
+    ggml_tensor * k = layers[ikv].k;
+    ggml_tensor * v = layers[ikv].v;
+    GGML_ASSERT(layers[ikv].tiered && layers[ikv].k_stg != nullptr && layers[ikv].v_stg != nullptr && !v_trans);
+
+    const int64_t n_tokens = k_cur->ne[2];
+    GGML_ASSERT(v_cur->ne[2] == n_tokens);
+    GGML_ASSERT(ggml_row_size(k_cur->type, k_cur->ne[0]) == k_cur->nb[1]);
+    GGML_ASSERT(ggml_row_size(v_cur->type, v_cur->ne[0]) == v_cur->nb[1]);
+
+    k_cur = ggml_view_2d(ctx, k_cur, k_cur->ne[0]*k_cur->ne[1], n_tokens, k_cur->nb[2], 0);
+    v_cur = ggml_view_2d(ctx, v_cur, v_cur->ne[0]*v_cur->ne[1], n_tokens, v_cur->nb[2], 0);
+    if (k_cur->type != k->type) {
+        k_cur = ggml_cpy(ctx, k_cur, ggml_new_tensor_2d(ctx, k->type, k_cur->ne[0], n_tokens));
+    }
+    if (v_cur->type != v->type) {
+        v_cur = ggml_cpy(ctx, v_cur, ggml_new_tensor_2d(ctx, v->type, v_cur->ne[0], n_tokens));
+    }
+    const auto & layer = layers[ikv];
+    return build_tiered_scatter2(ctx, k_cur, v_cur, idxs, k, v, layer.k_stg,
+            { layer.cache_slot_of_cell, layer.cache_clock, layer.k_stg, layer.v_stg, (int32_t) tiered_cache_rows });
+}
+
 ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const {
     GGML_UNUSED(sinfo);
 
@@ -1512,6 +2180,33 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
     GGML_ASSERT(ggml_row_size(k_cur->type, n_embd_head) == k_cur->nb[1]);
 
     k_cur = ggml_view_2d(ctx, k_cur, n_embd_gqa, n_tokens, k_cur->nb[2], 0);
+
+    if (indexer_split) {
+        // k_cur packs raw | pooled, only the raw half is stored, in pinned host memory.
+        // the pooled half is written by scatter_pooled when the pool forms
+        GGML_ASSERT(n_embd_gqa == 2*k->ne[0]);
+        k_cur = ggml_view_2d(ctx, k_cur, k->ne[0], n_tokens, k_cur->nb[1], 0);
+        if (k_cur->type == GGML_TYPE_F32 && k->type == GGML_TYPE_Q8_0 && k->ne[0] == 128) {
+            // quantize in the scatter kernel, no separate cpy node
+            return build_tiered_scatter(ctx, k_cur, k_idxs, k, layers[ikv].k_stg, {}, true);
+        }
+        if (k_cur->type != k->type) {
+            k_cur = ggml_cpy(ctx, k_cur, ggml_new_tensor_2d(ctx, k->type, k->ne[0], n_tokens));
+        } else {
+            k_cur = ggml_cont(ctx, k_cur);
+        }
+        return build_tiered_scatter(ctx, k_cur, k_idxs, k, layers[ikv].k_stg);
+    }
+
+    if (layers[ikv].tiered) {
+        if (k_cur->type != k->type) {
+            ggml_tensor * k_q = ggml_new_tensor_2d(ctx, k->type, n_embd_gqa, n_tokens);
+            k_cur = ggml_cpy(ctx, k_cur, k_q);
+        }
+        const auto & layer = layers[ikv];
+        return build_tiered_scatter(ctx, k_cur, k_idxs, k, layer.k_stg,
+                { layer.cache_slot_of_cell, layer.cache_clock, layer.k_stg, nullptr, (int32_t) tiered_cache_rows });
+    }
 
     const int64_t n_stream = k->ne[2];
 
@@ -1550,6 +2245,16 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
     // take this branch when FA is enabled (the V cache is not transposed)
     if (!v_trans) {
         v_cur = ggml_view_2d(ctx, v_cur, n_embd_gqa, n_tokens, v_cur->nb[2], 0);
+
+        if (layers[ikv].tiered && layers[ikv].v_stg != nullptr) {
+            if (v_cur->type != v->type) {
+                ggml_tensor * v_q = ggml_new_tensor_2d(ctx, v->type, n_embd_gqa, n_tokens);
+                v_cur = ggml_cpy(ctx, v_cur, v_q);
+            }
+            const auto & layer = layers[ikv];
+            return build_tiered_scatter(ctx, v_cur, v_idxs, v, layer.v_stg,
+                    { layer.cache_slot_of_cell, layer.cache_clock, nullptr, layer.v_stg, (int32_t) tiered_cache_rows });
+        }
 
         if (n_stream > 1) {
             const int64_t kv_size = get_size();
@@ -1630,6 +2335,12 @@ std::vector<ggml_tensor *> llama_kv_cache::get_v_rot() const {
 }
 
 void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const {
+    // the idxs stay unallocated when the graph does not reference them (e.g. the tiered
+    // K/V scatter writes both caches through k_idxs alone, leaving v_idxs unused)
+    if (dst->buffer == nullptr) {
+        return;
+    }
+
     const uint32_t n_tokens = ubatch->n_tokens;
     GGML_ASSERT(n_tokens == (int64_t) sinfo.size()*sinfo.n_stream());
 
@@ -1646,6 +2357,11 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
 }
 
 void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const {
+    // see set_input_k_idxs: unallocated means the graph does not reference the idxs
+    if (dst->buffer == nullptr) {
+        return;
+    }
+
     const uint32_t n_tokens = ubatch->n_tokens;
     GGML_ASSERT(n_tokens == (int64_t) sinfo.size()*sinfo.n_stream());
 
@@ -2467,6 +3183,7 @@ void llama_kv_cache::state_read_sinfo(
   llama_state_seq_flags   flags,
       slot_info_vec_t *   sinfos_out,
 const slot_info_vec_t *   sinfos_in) {
+    tiered_cache_invalidate();
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -2582,10 +3299,6 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
     // Iterate and write all the keys first, each row is a cell
     // Get whole range at a time
     for (const auto & layer : layers) {
-        const uint32_t il = layer.il;
-
-        const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
-
         auto * k = layer.k_stream[cr.strm];
 
         // Write key type
@@ -2593,7 +3306,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
         io.write(&k_type_i, sizeof(k_type_i));
 
         // Write row size of key
-        const uint64_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
+        const uint64_t k_size_row = ggml_row_size(k->type, k->ne[0]); // indexer split stores the raw half only
         io.write(&k_size_row, sizeof(k_size_row));
 
         // Read each range of cells of k_size length and write out
@@ -2907,8 +3620,6 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
     for (const auto & layer : layers) {
         const uint32_t il = layer.il;
 
-        const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
-
         auto * k = layer.k_stream[strm];
 
         // Read type of key
@@ -2923,7 +3634,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         // Read row size of key
         uint64_t k_size_row_ref;
         io.read(&k_size_row_ref, sizeof(k_size_row_ref));
-        const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
+        const size_t k_size_row = ggml_row_size(k->type, k->ne[0]);
         if (k_size_row != k_size_row_ref) {
             LLAMA_LOG_ERROR("%s: mismatched key row size (%zu != %zu, layer %d)\n", __func__, k_size_row, (size_t) k_size_row_ref, il);
             return false;
@@ -3018,6 +3729,8 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
 }
 
 void llama_kv_cache::state_clear(llama_seq_id seq_id) {
+    tiered_cache_invalidate();
+
     if (seq_id == -1) {
         clear(true);
         return;
@@ -3066,13 +3779,9 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
     const bool is_contiguous = sinfo.is_contiguous();
 
     for (const auto & layer : layers) {
-        const uint32_t il = layer.il;
-
-        const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
-
         auto * k = layer.k_stream[strm];
 
-        const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
+        const size_t k_size_row = ggml_row_size(k->type, k->ne[0]);
 
         if (is_contiguous) {
             ggml_backend_tensor_memset(k, 0, sinfo.head() * k_size_row, cell_count * k_size_row);
@@ -3228,6 +3937,31 @@ ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) cons
     return kv->get_v(ctx, il, n_kv, sinfos[i_cur]);
 }
 
+bool llama_kv_cache_context::is_tiered(int32_t il) const {
+    return kv->is_tiered(il);
+}
+
+uint32_t llama_kv_cache_context::get_tiered_stg_rows() const {
+    return kv->get_tiered_stg_rows();
+}
+
+uint32_t llama_kv_cache_context::get_tiered_cache_rows() const {
+    return kv->get_tiered_cache_rows();
+}
+
+ggml_tensor * llama_kv_cache_context::get_k_tiered(ggml_context * ctx, int32_t il, int64_t n_res, int64_t n_chunk) const {
+    return kv->get_k_tiered(ctx, il, n_res, n_chunk);
+}
+
+ggml_tensor * llama_kv_cache_context::get_v_tiered(ggml_context * ctx, int32_t il, int64_t n_res, int64_t n_chunk) const {
+    return kv->get_v_tiered(ctx, il, n_res, n_chunk);
+}
+
+ggml_tensor * llama_kv_cache_context::build_tiered_fill(ggml_context * ctx, ggml_tensor * sel_rows, int32_t il,
+        ggml_tensor ** deps, int n_deps) const {
+    return kv->build_tiered_fill(ctx, sel_rows, il, deps, n_deps);
+}
+
 ggml_tensor * llama_kv_cache_context::get_k_scale(int32_t il) const {
     return kv->get_k_scale(il);
 }
@@ -3242,6 +3976,10 @@ ggml_tensor * llama_kv_cache_context::cpy_k(ggml_context * ctx, ggml_tensor * k_
 
 ggml_tensor * llama_kv_cache_context::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il) const {
     return kv->cpy_v(ctx, v_cur, v_idxs, il, sinfos[i_cur]);
+}
+
+ggml_tensor * llama_kv_cache_context::cpy_kv_tiered(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * v_cur, ggml_tensor * idxs, int32_t il) const {
+    return kv->cpy_kv_tiered(ctx, k_cur, v_cur, idxs, il);
 }
 
 ggml_tensor * llama_kv_cache_context::build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const {

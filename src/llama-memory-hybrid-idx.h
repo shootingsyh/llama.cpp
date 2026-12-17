@@ -139,15 +139,21 @@ public:
         ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
+        bool is_split() const { return mem_idx != nullptr; }
 
     private:
         friend class llama_memory_hybrid_idx_context;
 
         kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd);
+        // indexer split: raw rows gather from host memory through the cache, pooled rows are
+        // the device tensor indexed by pool slot
+        kpool_access(ggml_context * ctx, const llama_kv_cache * mem_idx, int32_t il, ggml_tensor * pooled);
 
         ggml_context * ctx;
         ggml_tensor  * key_gate;
         ggml_tensor  * pooled;
+        const llama_kv_cache * mem_idx = nullptr;
+        int32_t il = -1;
     };
 
     using slot_info_vec_t = llama_kv_cache::slot_info_vec_t;
@@ -196,9 +202,12 @@ public:
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
+    // pool_range (F32 [2, n_tokens], can be null): visible pool range [p0, p1) per token, filled instead of
+    // pool_mask when pool_mask is null, so the graph can build the mask a chunk at a time
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
+                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr,
+                         ggml_tensor * pool_range = nullptr) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;
