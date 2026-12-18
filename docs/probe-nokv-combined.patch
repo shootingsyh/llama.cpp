@@ -1,5 +1,5 @@
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 93513c95c..e76a8b516 100644
+index 93513c95c..e638d4f1b 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -1,4 +1,5 @@
@@ -18,15 +18,7 @@ index 93513c95c..e76a8b516 100644
  #include <cstring>
  #include <fstream>
  #include <iomanip>
-@@ -1691,6 +1694,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
-     }
- 
-     void draft(common_speculative_draft_params_vec & dparams) override {
-+        tm_guard tm{this, true, true, std::chrono::steady_clock::now()};
-         auto & ctx_dft = params.ctx_dft;
- 
-         batch.clear();
-@@ -1997,6 +2001,38 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -1997,6 +2000,38 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
      int32_t n_batch_tgt = 0;
      std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
  
@@ -65,7 +57,7 @@ index 93513c95c..e76a8b516 100644
      common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
          : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
          , params(params.draft)
-@@ -2033,7 +2069,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2033,7 +2068,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
  
          // offload draft sampling to the backend
          backend_chains.assign(n_seq, nullptr);
@@ -74,7 +66,7 @@ index 93513c95c..e76a8b516 100644
              for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                  llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
                  llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
-@@ -2126,6 +2162,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2126,6 +2161,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
      }
  
      bool process(const common_batch & batch_in) override {
@@ -82,8 +74,11 @@ index 93513c95c..e76a8b516 100644
          if (batch_in.size() <= 0) {
              return true;
          }
-@@ -2275,6 +2312,81 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2273,8 +2309,84 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     }
+ 
      void draft(common_speculative_draft_params_vec & dparams) override {
++        tm_guard tm{this, true, true, std::chrono::steady_clock::now()};
          auto & ctx_dft = params.ctx_dft;
  
 +        // variant B (LLAMA_MTP_HEAD_FILE_B): step0 blk40, read h_nextn; step1
