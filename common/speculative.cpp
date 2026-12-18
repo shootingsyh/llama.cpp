@@ -1,4 +1,5 @@
 #include "speculative.h"
+#include <cstdlib>
 
 #include "common.h"
 #include "ggml.h"
@@ -2033,7 +2034,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         // offload draft sampling to the backend
         backend_chains.assign(n_seq, nullptr);
-        if (this->params.backend_sampling) {
+        if (this->params.backend_sampling && !getenv("LLAMA_MTP_HEAD_FILE") && !getenv("LLAMA_MTP_HEAD_FILE_B")) {
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
                 llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
@@ -2274,6 +2275,81 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
+
+        // variant B (LLAMA_MTP_HEAD_FILE_B): step0 blk40, read h_nextn; step1
+        // embd-input decode imputes emb(d1) in-graph, ids packed in nextn[0..1]
+        if (getenv("LLAMA_MTP_HEAD_FILE_B")) {
+            const int32_t n_cur = llama_model_n_embd_inp(llama_get_model(ctx_dft));
+            std::vector<float> zeros_cur(n_cur, 0.0f);
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                auto & dp = dparams[seq_id];
+                if (!dp.drafting) continue;
+                dp.result_q = nullptr;
+                common_sampler_reset(smpls[seq_id].get());
+                batch.clear();
+                const int32_t idx0 = batch.add(dp.id_last, dp.pos0, seq_id, true);
+                batch.set_embd_state(idx0, { pending_h[seq_id].data(), 1, (size_t) n_embd });
+                if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) continue;
+                const float * hp = llama_get_embeddings_nextn_ith(ctx_dft, idx0);
+                if (!hp) continue;
+                std::vector<float> h0(hp, hp + n_embd);
+                batch.clear();
+                llama_pos pos1 = dp.pos0 + 1;
+                const int32_t i1 = batch.add_embd({ zeros_cur.data(), 1, (size_t) n_cur }, &pos1, seq_id, true);
+                batch.set_embd_state(i1, { h0.data(), 1, (size_t) n_embd });
+                if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) continue;
+                const float * packed = llama_get_embeddings_nextn_ith(ctx_dft, i1);
+                if (!packed) continue;
+                for (int k = 0; k < 2 && (int) dp.result->size() < params.n_max; k++) {
+                    const llama_token id = (llama_token) packed[k];
+                    if (getenv("LLAMA_MTP_HEAD_DEBUG")) {
+                        fprintf(stderr, "headB draft seq=%d pos=%d k=%d tok=%d\n", seq_id, dp.pos0, k, id);
+                    }
+                    dp.result->push_back(id);
+                }
+                if (dp.result->size() < (size_t) params.n_min) dp.result->clear();
+            }
+            return;
+        }
+
+        // hidden-only head mode (LLAMA_MTP_HEAD_FILE): step0 blk40 without lm_head,
+        // then one embd-input decode computing [lm_head(cur0), lm_head(f(cur0))]
+        if (getenv("LLAMA_MTP_HEAD_FILE")) {
+            const int32_t n_cur = llama_model_n_embd_inp(llama_get_model(ctx_dft));
+            std::vector<float> zeros_h(n_embd, 0.0f);
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                auto & dp = dparams[seq_id];
+                if (!dp.drafting) continue;
+                dp.result_q = nullptr;
+                common_sampler_reset(smpls[seq_id].get());
+                batch.clear();
+                const int32_t idx0 = batch.add(dp.id_last, dp.pos0, seq_id, true);
+                batch.set_embd_state(idx0, { pending_h[seq_id].data(), 1, (size_t) n_embd });
+                if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) continue;
+                const float * cur0p = llama_get_embeddings_nextn_ith(ctx_dft, idx0); // cur0 packed in first n_cur dims
+                if (!cur0p) continue;
+                std::vector<float> cur0(cur0p, cur0p + n_cur);
+                batch.clear();
+                llama_pos pos1 = dp.pos0 + 1, pos2 = dp.pos0 + 2;
+                const int32_t i1 = batch.add_embd({ cur0.data(), 1, (size_t) n_cur }, &pos1, seq_id, true);
+                batch.set_embd_state(i1, { zeros_h.data(), 1, (size_t) n_embd });
+                const int32_t i2 = batch.add_embd({ cur0.data(), 1, (size_t) n_cur }, &pos2, seq_id, true);
+                batch.set_embd_state(i2, { zeros_h.data(), 1, (size_t) n_embd });
+                if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) continue;
+                for (int32_t idx : { i1, i2 }) {
+                    if ((int) dp.result->size() >= params.n_max) break;
+                    const float * packed = llama_get_embeddings_nextn_ith(ctx_dft, idx);
+                    if (!packed) break;
+                    const llama_token id = (llama_token) packed[0];
+                    if (getenv("LLAMA_MTP_HEAD_DEBUG")) {
+                        fprintf(stderr, "head draft seq=%d pos=%d row=%d tok=%d\n", seq_id, dp.pos0, idx, id);
+                    }
+                    dp.result->push_back(id);
+                }
+                if (dp.result->size() < (size_t) params.n_min) dp.result->clear();
+            }
+            return;
+        }
 
         batch.clear();
 

@@ -6,6 +6,11 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cstring>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -591,6 +596,91 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     res->t_logits = cur;
 }
 
+// hidden-only MTP head (experimental, LLAMA_MTP_HEAD_FILE): MLP f(cur0) -> cur1,
+// replacing the second blk40 draft step. Weights are a flat binary from export_head.py,
+// loaded once into a static ggml context on the output tensor's buffer type.
+struct mtp_head_weights {
+    ggml_context * ctx = nullptr;
+    ggml_backend_buffer_t buf = nullptr;
+    int blocks = 0;
+    int hidden = 0;
+    std::vector<ggml_tensor *> norm, up, down;
+    ggml_tensor * out_norm = nullptr; // HMTB only
+};
+
+static const mtp_head_weights * mtp_head_load(ggml_tensor * ref, const char * env = "LLAMA_MTP_HEAD_FILE") {
+    static mtp_head_weights * ws[2] = { nullptr, nullptr };
+    static bool tried[2] = { false, false };
+    const int slot = strcmp(env, "LLAMA_MTP_HEAD_FILE_B") == 0 ? 1 : 0;
+    if (tried[slot]) return ws[slot];
+    tried[slot] = true;
+    const char * path = getenv(env);
+    if (!path) return nullptr;
+    FILE * f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "mtp head: cannot open %s\n", path); return nullptr; }
+    char magic[4]; uint32_t blocks = 0, hidden = 0, dim = 0;
+    if (fread(magic, 1, 4, f) != 4 || (memcmp(magic, "HMTP", 4) != 0 && memcmp(magic, "HMTB", 4) != 0) ||
+        fread(&blocks, 4, 1, f) != 1 || fread(&hidden, 4, 1, f) != 1 || fread(&dim, 4, 1, f) != 1) {
+        fprintf(stderr, "mtp head: bad header %s\n", path); fclose(f); return nullptr;
+    }
+    ws[slot] = new mtp_head_weights();
+    mtp_head_weights * w = ws[slot];
+    w->blocks = blocks; w->hidden = hidden;
+    const bool is_b = memcmp(magic, "HMTB", 4) == 0;
+    ggml_init_params ip = { 16*1024*1024, nullptr, true };
+    w->ctx = ggml_init(ip);
+    std::vector<std::vector<uint16_t>> host;
+    for (uint32_t b = 0; b < blocks; b++) {
+        w->norm.push_back(ggml_new_tensor_1d(w->ctx, GGML_TYPE_F16, dim));
+        w->up.push_back(ggml_new_tensor_2d(w->ctx, GGML_TYPE_F16, dim, hidden));
+        w->down.push_back(ggml_new_tensor_2d(w->ctx, GGML_TYPE_F16, hidden, dim));
+        for (ggml_tensor * t : { w->norm.back(), w->up.back(), w->down.back() }) {
+            std::vector<uint16_t> data(ggml_nelements(t));
+            if (fread(data.data(), 2, data.size(), f) != data.size()) {
+                fprintf(stderr, "mtp head: truncated %s\n", path); fclose(f); return nullptr;
+            }
+            host.push_back(std::move(data));
+        }
+    }
+    if (is_b) {
+        w->out_norm = ggml_new_tensor_1d(w->ctx, GGML_TYPE_F16, dim);
+        std::vector<uint16_t> data(dim);
+        if (fread(data.data(), 2, dim, f) != dim) {
+            fprintf(stderr, "mtp head: truncated out_norm %s\n", path); fclose(f); return nullptr;
+        }
+        host.push_back(std::move(data));
+    }
+    fclose(f);
+    w->buf = ggml_backend_alloc_ctx_tensors_from_buft(w->ctx, ggml_backend_buffer_get_type(ref->buffer));
+    if (!w->buf) { fprintf(stderr, "mtp head: alloc failed\n"); return nullptr; }
+    size_t hi = 0;
+    for (uint32_t b = 0; b < blocks; b++) {
+        for (ggml_tensor * t : { w->norm[b], w->up[b], w->down[b] }) {
+            ggml_backend_tensor_set(t, host[hi].data(), 0, host[hi].size()*2);
+            hi++;
+        }
+    }
+    if (w->out_norm) {
+        ggml_backend_tensor_set(w->out_norm, host[hi].data(), 0, host[hi].size()*2);
+    }
+    fprintf(stderr, "mtp head: loaded %s blocks=%u hidden=%u dim=%u\n", path, blocks, hidden, dim);
+    return w;
+}
+
+static ggml_tensor * mtp_head_apply(ggml_context * ctx0, const mtp_head_weights * hw, ggml_tensor * x) {
+    for (int b = 0; b < hw->blocks; b++) {
+        ggml_tensor * xn = ggml_rms_norm(ctx0, x, 1e-5f);
+        xn = ggml_mul(ctx0, xn, ggml_cast(ctx0, hw->norm[b], GGML_TYPE_F32));
+        ggml_tensor * up = ggml_silu(ctx0, ggml_mul_mat(ctx0, hw->up[b], xn));
+        x = ggml_add(ctx0, x, ggml_mul_mat(ctx0, hw->down[b], up));
+    }
+    if (hw->out_norm) {
+        x = ggml_rms_norm(ctx0, x, 1e-5f);
+        x = ggml_mul(ctx0, x, ggml_cast(ctx0, hw->out_norm, GGML_TYPE_F32));
+    }
+    return x;
+}
+
 llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     graph(params, no_build{}) {
     GGML_ASSERT(hparams.n_layer_nextn == 1 && "qwen4exp MTP has a single block");
@@ -615,8 +705,50 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     inp->h = build_inp_embd_state(inp.get(), hparams.n_embd_out());
 
+    // hidden-only head step: embd input rows are [cur0, cur0], output logits rows
+    // are [lm_head(cur0), lm_head(f(cur0))] in one lm_head read, no blk40/KV append
+    if (!ubatch.token) {
+        if (const mtp_head_weights * hw = mtp_head_load(model.output)) {
+            ggml_tensor * cur = inp->embd; // [n_embd, n_tokens]
+            ggml_tensor * x = mtp_head_apply(ctx0, hw, cur);
+            // row 0 identity, row 1 MLP: s = [0, 1]
+            ggml_tensor * s = ggml_reshape_2d(ctx0, ggml_arange(ctx0, 0.0f, (float) n_tokens, 1.0f), 1, n_tokens);
+            ggml_tensor * out = ggml_add(ctx0, ggml_mul(ctx0, cur, ggml_sub(ctx0, ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_tokens), 1.0f), s)),
+                                              ggml_mul(ctx0, x, s));
+            // keep h input live (framework always sets embd_state)
+            out = ggml_add(ctx0, out, ggml_scale(ctx0, ggml_view_2d(ctx0, inp->h, n_embd, n_tokens, inp->h->nb[1], 0), 0.0f));
+            cb(out, "result_norm", -1);
+            res->t_embd = out;
+            ggml_tensor * logits = build_lora_mm(model.output, out);
+            cb(logits, "result_output", -1);
+            res->t_logits = logits;
+            // pack argmax token ids into t_h_nextn row heads for host readout
+            // without copying full logits (head rows have output=false)
+            ggml_tensor * ids = ggml_cast(ctx0, ggml_top_k(ctx0, logits, 1), GGML_TYPE_F32); // [1, n_tokens]
+            ggml_tensor * pad = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd*hc - 1, n_tokens), 0.0f);
+            res->t_h_nextn = ggml_concat(ctx0, ids, pad, 0);
+            cb(res->t_h_nextn, "h_nextn", il);
+            ggml_build_forward_expand(gf, res->t_h_nextn);
+            res->add_input(std::move(inp));
+            return;
+        }
+    }
+
+    // variant B: embd-input decode with h = step0 h_nextn. cur0 is recomputed
+    // from h via head_mix, g(cur0) imputes emb(d1), blk40 runs as step1, and
+    // [cur0, cur1] share one lm_head read; ids packed in t_h_nextn[0..1].
+    ggml_tensor * b_cur0 = nullptr;
+    const mtp_head_weights * hw_b = !ubatch.token ? mtp_head_load(model.output, "LLAMA_MTP_HEAD_FILE_B") : nullptr;
     ggml_tensor * tok_embd;
-    if (ubatch.token) {
+    if (hw_b) {
+        hc_mix hm = build_hc_mix(ggml_reshape_3d(ctx0, inp->h, n_embd, hc, n_tokens),
+                layer.nextn.hc_head_norm, layer.nextn.hc_head_down, layer.nextn.hc_head_up,
+                nullptr, nullptr, il);
+        b_cur0 = hm.cur;
+        tok_embd = mtp_head_apply(ctx0, hw_b, b_cur0);
+        // keep embd input live (framework sets a dummy)
+        tok_embd = ggml_add(ctx0, tok_embd, ggml_scale(ctx0, inp->embd, 0.0f));
+    } else if (ubatch.token) {
         tok_embd = ggml_get_rows(ctx0, model.tok_embd, inp->tokens);
     } else {
         tok_embd = inp->embd;
@@ -681,7 +813,28 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    if (getenv("LLAMA_MTP_HEAD_FILE") && !hw_b) {
+        // pack cur0 into the first n_embd dims of t_h_nextn for host readout
+        // (draft h_nextn is otherwise unused in head mode)
+        ggml_tensor * rest = ggml_view_2d(ctx0, flat_out, n_embd*(hc-1), flat_out->ne[1],
+                                          flat_out->nb[1], n_embd*sizeof(float));
+        res->t_h_nextn = ggml_concat(ctx0, cur, rest, 0);
+        ggml_build_forward_expand(gf, res->t_h_nextn);
+    }
+    if (hw_b) {
+        ggml_tensor * both = ggml_concat(ctx0, b_cur0, cur, 1); // [n_embd, 2]
+        ggml_tensor * logits = build_lora_mm(model.output, both);
+        ggml_tensor * ids = ggml_cast(ctx0, ggml_top_k(ctx0, logits, 1), GGML_TYPE_F32); // [1, 2]
+        ggml_tensor * ids_t = ggml_cont(ctx0, ggml_transpose(ctx0, ids)); // [2, 1]
+        ggml_tensor * pad = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd*hc - 2, 1), 0.0f);
+        res->t_h_nextn = ggml_concat(ctx0, ids_t, pad, 0);
+        ggml_build_forward_expand(gf, res->t_h_nextn);
+        cur = ggml_view_2d(ctx0, logits, logits->ne[0], 1, logits->nb[1], 0);
+    } else if (getenv("LLAMA_MTP_HEAD_FILE") || getenv("LLAMA_MTP_HEAD_FILE_B")) {
+        cur = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, model.output->ne[1], cur->ne[1]), 0.0f);
+    } else {
+        cur = build_lora_mm(model.output, cur);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
