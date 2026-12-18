@@ -159,3 +159,29 @@ so catch-up copies all h_nextn rows D2H (~32KB/row) even though
 quantifies it. ABAB verification (base / r2 FT v3fix / base, eng_code
 32k + 128k x 2048, tiered+split pool 262144 parallel 4, greedy seed 42)
 follows in a follow-up commit.
+
+ABAB result (2026-12-18, fix commit above; same patched binary, base =
+no head env, FT = `headA_r2_ft.bin`; eng_code held-out offset 500k,
+greedy seed 42, tiered+split pool 262144 parallel 4; RoboRun eval_q99
+running throughout, light contention):
+
+| variant | prompt | acceptance | mean_len | ms/round | decode tok/s | prompt_ms |
+|---|---|---|---|---|---|---|
+| base1 | 32k | 0.842 | 2.686 | 11.42 | 235.2 | 6338 |
+| FT v3fix | 32k | 0.907 | 2.817 | 11.33 | 248.6 | 6372 |
+| base2 | 32k | 0.884 | 2.769 | 11.35 | 243.9 | 6298 |
+| base1 | 128k | 0.840 | 2.682 | 12.54 | 213.8 | 31695 |
+| FT v3fix | 128k | 0.918 | 2.837 | 12.24 | 231.8 | 31734 |
+| base2 | 128k | 0.834 | 2.670 | 12.46 | 214.2 | 31681 |
+
+Aggregate 32k+128k: base1 acc 0.841 / 11.98 ms/round / 224.0 tok/s;
+FT v3fix 0.912 / 11.79 / 239.9; base2 0.858 / 11.92 / 228.1. FT decode
++3.8% at 32k and +8.3% at 128k vs the base mean, outside the base-base
+spread at 128k and above the better base at 32k; ms/round is only
+~0.16ms below base aggregate (acceptance/mean_len carries most of the
+win — a longer mean_len also makes each target verify wider). No abort
+at 32k or 128k catch-up. short128 hash identical across variants
+(`94c3845dadd4a038`); long-prompt hashes differ base-vs-base too
+(trajectory nondeterminism). Unmasked h_nextn catch-up D2H shows up as
+only ~+0.9% prompt_ms at 32k and ~+0.15% at 128k (async, overlapped).
+Production restored health ok, WSL repo clean @630d9923e.
