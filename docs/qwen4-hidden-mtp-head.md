@@ -74,3 +74,66 @@ in head mode on the first 32k prompt: abort in
 (short prompts fine, base mode fine). Landed unvalidated per commit-first
 rule; fix as a follow-up commit, do not enable head mode on that build for
 long prompts until fixed. v1 build above is the validated one.
+
+## Round 2 retrain (2026-12-17/18, engineering-weighted seed)
+
+Seed `r2/seed_r2.txt`: 24,682,669 chars (sha256
+`e64a18ea4072b06ce6ca4aec9e3ed0b6766252a8ef4db3c365f7547b0f914de9`),
+~85% engineering (C++ llama.cpp common/src/include/tools, Python stdlib,
+libstdc++ headers, RFCs, WikiText-2, GSM8K train) + ~15%
+literature/Chinese/dialogue. Held-out sets frozen before training
+(manifest with sha256 in WSL `~/hidden-mtp/r2/manifest.json`): eng =
+ggml source / RFC 9000-9002 / GSM8K test; lit = Moby Dick / Jane Eyre /
+Xiyouji. Extract 3,670,016 train samples (prompt 256/1k/4k/12k/28k mix),
+scratch 4 epochs (best epoch2), FT from Stage A scratch 2 epochs
+(best epoch1). Offline p_pos1cond on r2_eval: scratch 0.487, FT 0.515
+(Stage A init was 0.327 there). ggml-vs-torch export cos ~1.0, row0
+identity exact.
+
+Weights (not in git, 67,117,072 bytes each):
+
+```
+LLAMA_MTP_HEAD_FILE=/home/shootingsyh/hidden-mtp/headA_r2_ft.bin
+LLAMA_MTP_HEAD_FILE=/home/shootingsyh/hidden-mtp/headA_r2_scratch.bin
+```
+
+- `headA_r2_ft.bin` — md5 `ed7454f633822c33f95c2c1eb20c86b5`,
+  sha256 `0ee80fdedce6a2fc1c7f2de38bdba695a2cbb6a456e9ee2939e98c779de20915`
+- `headA_r2_scratch.bin` — md5 `73285bca37e36cdd548c1b2e2d9dea56`,
+  sha256 `b83839991f73f0be679f19d1ed9879709756ecc61b98b7b5011bde700c510b95`
+
+### Held-out bench (v1 patch, tiered+split pool 262144, parallel 4,
+greedy seed 42, 32k prompts x 2048, aggregated per distribution)
+
+Engineering (eng_code + eng_rfc9000 + eng_math_gsmtest):
+
+| variant | acceptance | mean_len | ms/round | decode tok/s |
+|---|---|---|---|---|
+| base1 (partial, see note) | 0.761 | 2.524 | 12.19 | 207.0 |
+| r2 scratch | 0.761 | 2.524 | 10.23 | 246.7 |
+| r2 FT | 0.830 | 2.661 | 10.16 | 261.8 |
+| base2 | 0.787 | 2.575 | 10.55 | 244.1 |
+| base3 (rerun) | 0.805 | 2.611 | 10.67 | 244.8 |
+
+Literature (lit_moby + lit_jane + lit_xiyou):
+
+| variant | acceptance | mean_len | ms/round | decode tok/s |
+|---|---|---|---|---|
+| r2 scratch | 0.428 | 1.858 | 10.25 | 181.2 |
+| r2 FT | 0.404 | 1.810 | 10.02 | 180.7 |
+| base2 | 0.347 | 1.696 | 10.46 | 162.1 |
+| base3 (rerun) | 0.463 | 1.927 | 10.62 | 181.5 |
+
+All six held-out: scratch acc 0.569 / 208.9 tok/s, FT 0.576 / 213.8,
+base2 0.522 / 194.8, base3 0.608 / 208.4. short128 hash identical
+across variants (`94c3845dadd4a038`).
+
+Notes: base1 aborted mid-bench (CUDA abort in
+`ggml_cuda_internal_cache_resolve` on lit_jane; its eng numbers also ran
+~15% slow, cold/contaminated), so base3 was rerun after ALL_DONE for a
+second complete base. Trajectory nondeterminism is large (base2 vs base3
+lit acceptance 0.347 vs 0.463), so read decode deltas against the base
+spread: FT eng +7% vs base2/base3 mean (261.8 vs ~244.5) is outside the
+base-base spread; scratch eng +1% is inside it. Lit FT/scratch ~181
+matches base3 and beats base2 — no lit regression vs the better base,
+but not a proven win either. FT is the preferred r2 head.
