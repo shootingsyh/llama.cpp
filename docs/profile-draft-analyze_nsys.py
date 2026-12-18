@@ -24,8 +24,18 @@ for k, v in sorted(ranges.items()):
     print(f"RANGE {k} n={len(v)} med_us={durs[len(durs)//2]:.1f} mean_us={sum(durs)/len(durs):.1f}")
 if not ranges:
     sys.exit(0)
-# steady draft windows: skip first 80, take next 250
-draft = ranges.get("mtp_draft", [])[80:330]
+# steady draft windows: skip warmup/short (first 108), keep windows where CUPTI
+# kernel activity was not dropped (kernel count in window > 50)
+_all_draft = ranges.get("mtp_draft", [])[108:]
+_kstarts = sorted(r[0] for r in db.execute("select start from CUPTI_ACTIVITY_KIND_KERNEL"))
+import bisect
+draft = []
+for s, e, t in _all_draft:
+    n = bisect.bisect_right(_kstarts, e) - bisect.bisect_left(_kstarts, s)
+    if n > 50:
+        draft.append((s, e, t))
+print(f"DRAFT windows total={len(_all_draft)} kernel_complete={len(draft)}")
+draft = draft[:200]
 proc = [r for r in ranges.get("mtp_process", []) if draft and r[0] >= draft[0][0]-5_000_000 and r[0] <= draft[-1][1]][:len(draft)]
 print(f"WINDOWS draft={len(draft)} process={len(proc)} span_s={(draft[-1][1]-draft[0][0])/1e9:.2f}" if draft else "no draft")
 def load(table, cols):
