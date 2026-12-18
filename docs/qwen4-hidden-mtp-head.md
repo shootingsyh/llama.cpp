@@ -175,7 +175,7 @@ running throughout, light contention):
 | base2 | 128k | 0.834 | 2.670 | 12.46 | 214.2 | 31681 |
 
 Aggregate 32k+128k: base1 acc 0.841 / 11.98 ms/round / 224.0 tok/s;
-FT v3fix 0.912 / 11.79 / 239.9; base2 0.858 / 11.92 / 228.1. FT decode
+FT v3fix 0.912 / 11.78 / 239.9; base2 0.858 / 11.92 / 228.1. FT decode
 +3.8% at 32k and +8.3% at 128k vs the base mean, outside the base-base
 spread at 128k and above the better base at 32k; ms/round is only
 ~0.16ms below base aggregate (acceptance/mean_len carries most of the
