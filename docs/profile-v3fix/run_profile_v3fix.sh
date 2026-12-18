@@ -55,6 +55,7 @@ run_server() {
   for i in $(seq 1 120); do kill -0 $SRV 2>/dev/null || { echo SERVER_DIED; break; }; curl -s -m 2 http://127.0.0.1:18081/health | grep -q ok && break; sleep 2; done
   curl -s -m 2 http://127.0.0.1:18081/health; echo " $label health"
   $PY "$@"; echo BENCH_RC:$?
+  echo "-- invalid-nextn count $label: $(grep -c 'invalid nextn' profile_v3fix/server_$label.log)"
   echo "-- mtp-timing $label"; grep -E "mtp-timing" profile_v3fix/server_$label.log
   kill $SRV 2>/dev/null; wait $SRV 2>/dev/null; sleep 2
 }
@@ -74,6 +75,7 @@ run_nsys() {
   for i in $(seq 1 150); do kill -0 $SRV 2>/dev/null || { echo SERVER_DIED; break; }; curl -s -m 2 http://127.0.0.1:18081/health | grep -q ok && break; sleep 2; done
   curl -s -m 2 http://127.0.0.1:18081/health; echo " $label health"
   $PY profile/bench2.py $label 32768 1024; echo BENCH_RC:$?
+  echo "-- invalid-nextn count $label: $(grep -c 'invalid nextn' profile_v3fix/server_$label.log)"
   echo "-- mtp-timing $label"; grep -E "mtp-timing" profile_v3fix/server_$label.log | tail -4
   kill -INT $SRV 2>/dev/null
   for i in $(seq 1 60); do kill -0 $SRV 2>/dev/null || break; sleep 2; done
