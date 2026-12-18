@@ -12,12 +12,9 @@ def rep(old, new, n=1):
 # A. nvtx weak symbols at file scope
 rep('#include "speculative.h"\n#include <cstdlib>\n',
     '#include "speculative.h"\n#include <cstdlib>\n'
-    'extern "C" {\n'
-    '__attribute__((weak)) int nvtxRangePushA(const char *);\n'
-    '__attribute__((weak)) int nvtxRangePop();\n'
-    '}\n'
-    'static inline void prof_nvtx_push(const char * n) { if (nvtxRangePushA) nvtxRangePushA(n); }\n'
-    'static inline void prof_nvtx_pop() { if (nvtxRangePop) nvtxRangePop(); }\n')
+    '#include </usr/local/cuda/include/nvtx3/nvtx3.hpp>\n'
+    'static inline void prof_nvtx_push(const char * n) { nvtxRangePushA(n); }\n'
+    'static inline void prof_nvtx_pop() { nvtxRangePop(); }\n')
 
 # B. sub-timers + span helper after tm_guard
 rep('    };\n\n    common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)',
