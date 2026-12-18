@@ -835,7 +835,13 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         res->t_h_nextn = ggml_concat(ctx0, ids_t, pad, 0);
         ggml_build_forward_expand(gf, res->t_h_nextn);
         cur = ggml_view_2d(ctx0, logits, logits->ne[0], 1, logits->nb[1], 0);
-    } else if (getenv("LLAMA_MTP_HEAD_FILE") || getenv("LLAMA_MTP_HEAD_FILE_B")) {
+    } else if (head_small) {
+        // fake logits only where inp_out_ids was skipped: with out_ids present
+        // (large catch-up) the fill orphans flat_out/head_mix (t_embd is not
+        // expanded when t_logits exists), inp_out_ids is never allocated, and
+        // llm_graph_input_out_ids::set_input aborts on its null buffer.
+        // Large batches keep the real lm_head over flat_out; catch-up rows are
+        // output=false, so that is a 0-row matmul with no logits D2H either.
         cur = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, model.output->ne[1], cur->ne[1]), 0.0f);
     } else {
         cur = build_lora_mm(model.output, cur);

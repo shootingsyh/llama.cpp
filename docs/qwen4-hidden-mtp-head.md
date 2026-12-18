@@ -137,3 +137,25 @@ spread: FT eng +7% vs base2/base3 mean (261.8 vs ~244.5) is outside the
 base-base spread; scratch eng +1% is inside it. Lit FT/scratch ~181
 matches base3 and beats base2 — no lit regression vs the better base,
 but not a proven win either. FT is the preferred r2 head.
+
+## D2H v3 catch-up abort fix (2026-12-18, committed before verifying)
+
+Stage C (v3) aborted on the first 32k prompt in head mode:
+`llama-graph.cpp:373 GGML_ASSERT(ggml_backend_buffer_is_host(out_ids->buffer))`
+in `llm_graph_input_out_ids::set_input`, via speculative `process()`
+catch-up; short128 was fine. Root cause: for large batches v3 still
+registers `inp_out_ids`, but the fake-logits fill no longer depends on
+`flat_out`/`head_mix`, and `t_embd` is not expanded when `t_logits`
+exists — so `flat_out` is unreachable, `inp_out_ids` is never allocated,
+and `set_inputs` unconditionally calls `set_input` on it. (Small batches
+were already fixed in v3 by skipping `build_inp_out_ids`.) Fix: fake
+logits only in the `head_small` case where out_ids is skipped; large
+batches keep the real lm_head over `flat_out` — catch-up rows are
+`output=false`, so that is a 0-row matmul and still copies no logits.
+This also covers variant B large catch-up, which had the same orphaning.
+Known remaining cost: head mode sets ctx_dft embeddings_nextn unmasked,
+so catch-up copies all h_nextn rows D2H (~32KB/row) even though
+`process()` never reads ctx_dft rows; prompt_ms in the ABAB below
+quantifies it. ABAB verification (base / r2 FT v3fix / base, eng_code
+32k + 128k x 2048, tiered+split pool 262144 parallel 4, greedy seed 42)
+follows in a follow-up commit.
