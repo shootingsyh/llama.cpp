@@ -2052,7 +2052,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         chain_heads   = n_mtp_layers > 1 && !is_mem_shared;
 
         llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ is_mem_shared);
-        llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ true);
+        llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ !getenv("LLAMA_MTP_HEAD_FILE"));
 
         if (chain_heads) {
             this->params.n_max = std::min(this->params.n_max, n_mtp_layers);
@@ -2323,7 +2323,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 dp.result_q = nullptr;
                 common_sampler_reset(smpls[seq_id].get());
                 batch.clear();
-                const int32_t idx0 = batch.add(dp.id_last, dp.pos0, seq_id, true);
+                const int32_t idx0 = batch.add(dp.id_last, dp.pos0, seq_id, false);
                 batch.set_embd_state(idx0, { pending_h[seq_id].data(), 1, (size_t) n_embd });
                 if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) continue;
                 const float * cur0p = llama_get_embeddings_nextn_ith(ctx_dft, idx0); // cur0 packed in first n_cur dims
@@ -2331,9 +2331,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 std::vector<float> cur0(cur0p, cur0p + n_cur);
                 batch.clear();
                 llama_pos pos1 = dp.pos0 + 1, pos2 = dp.pos0 + 2;
-                const int32_t i1 = batch.add_embd({ cur0.data(), 1, (size_t) n_cur }, &pos1, seq_id, true);
+                const int32_t i1 = batch.add_embd({ cur0.data(), 1, (size_t) n_cur }, &pos1, seq_id, false);
                 batch.set_embd_state(i1, { zeros_h.data(), 1, (size_t) n_embd });
-                const int32_t i2 = batch.add_embd({ cur0.data(), 1, (size_t) n_cur }, &pos2, seq_id, true);
+                const int32_t i2 = batch.add_embd({ cur0.data(), 1, (size_t) n_cur }, &pos2, seq_id, false);
                 batch.set_embd_state(i2, { zeros_h.data(), 1, (size_t) n_embd });
                 if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) continue;
                 for (int32_t idx : { i1, i2 }) {

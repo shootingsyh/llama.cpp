@@ -773,7 +773,10 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     }
 
     ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    // head mode small batches read cur0 from flat (all rows, output=false):
+    // skip out_ids entirely, else the unreachable input is never allocated
+    ggml_tensor * inp_out_ids = (getenv("LLAMA_MTP_HEAD_FILE") && !hw_b && n_tokens <= 64)
+        ? nullptr : build_inp_out_ids();
 
     ggml_tensor * h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
     h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
@@ -806,18 +809,20 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(res->t_h_nextn, "h_nextn", il);
     ggml_build_forward_expand(gf, res->t_h_nextn);
 
-    hc_mix head_mix = build_hc_mix(ggml_reshape_3d(ctx0, flat_out, n_embd, hc, flat_out->ne[1]),
+    const bool head_small = getenv("LLAMA_MTP_HEAD_FILE") && !hw_b && n_tokens <= 64;
+    ggml_tensor * head_in = head_small ? flat : flat_out;
+    hc_mix head_mix = build_hc_mix(ggml_reshape_3d(ctx0, head_in, n_embd, hc, head_in->ne[1]),
             layer.nextn.hc_head_norm, layer.nextn.hc_head_down, layer.nextn.hc_head_up,
             nullptr, nullptr, il);
     cur = head_mix.cur;
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    if (getenv("LLAMA_MTP_HEAD_FILE") && !hw_b) {
+    if (head_small) {
         // pack cur0 into the first n_embd dims of t_h_nextn for host readout
-        // (draft h_nextn is otherwise unused in head mode)
-        ggml_tensor * rest = ggml_view_2d(ctx0, flat_out, n_embd*(hc-1), flat_out->ne[1],
-                                          flat_out->nb[1], n_embd*sizeof(float));
+        // (draft h_nextn is otherwise unused in head mode; rows are unmasked)
+        ggml_tensor * rest = ggml_view_2d(ctx0, flat, n_embd*(hc-1), flat->ne[1],
+                                          flat->nb[1], n_embd*sizeof(float));
         res->t_h_nextn = ggml_concat(ctx0, cur, rest, 0);
         ggml_build_forward_expand(gf, res->t_h_nextn);
     }
