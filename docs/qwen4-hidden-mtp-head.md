@@ -43,3 +43,34 @@ tiered+split, pool 262144, parallel 4, greedy seed 42, 32k prompts
 | base2   | 0.772 | 2.546 | 12.22 | 208.3 |
 
 short128 output hash identical across variants (`94c3845dadd4a038`).
+
+## Out-of-distribution check (2026-12-17, after landing)
+
+Same ABAB setup, 32k prompts x 2048 from corpora never used as seeds:
+Honglou Meng (Chinese fiction), Pride and Prejudice (English fiction),
+GSM8K (math). Run on the v1 integration build (see D2H note below).
+
+| variant | acceptance | mean_len | ms/round | decode tok/s |
+|---|---|---|---|---|
+| base1   | 0.441 | 1.883 | 12.46 | 151.1 |
+| scratch | 0.403 | 1.808 | 12.16 | 148.6 |
+| FT      | 0.391 | 1.783 | 12.09 | 147.5 |
+| base2   | 0.458 | 1.918 | 12.66 | 151.5 |
+
+Verdict: the head's advantage does not generalize OOD. Rounds stay cheaper
+(-0.3..-0.5 ms) but acceptance drops below base (base itself collapses from
+~0.78 in-distribution to ~0.45 OOD), so decode ends ~2% under base. Per
+prompt, scratch wins only on Honglou (acc 0.386 vs base 0.328/0.412, decode
+144.0 vs 132.6/144.6); it loses on Pride (0.259 vs ~0.32) and GSM8K
+(0.642 vs 0.74-0.79). Trajectory nondeterminism makes per-prompt numbers
+noisy (base-base honglou acc spread 0.33-0.49 across runs). Next training
+round needs broader seed corpora (fiction/dialogue/math/Chinese).
+
+## D2H v3 status
+
+The follow-up D2H commit (output=false head rows, unmasked ctx_dft) crashes
+in head mode on the first 32k prompt: abort in
+`llm_graph_input_out_ids::set_input` during `process()` catch-up prefill
+(short prompts fine, base mode fine). Landed unvalidated per commit-first
+rule; fix as a follow-up commit, do not enable head mode on that build for
+long prompts until fixed. v1 build above is the validated one.
