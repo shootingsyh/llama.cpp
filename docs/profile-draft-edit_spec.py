@@ -106,10 +106,18 @@ rep('''                if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, bat
                   if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) continue; }
                 { tm_span sp{&tm_s1_sync, "mtp_s1_sync"};
                 for (int32_t idx : { i1, i2 }) {''')
-rep('''                    dp.result->push_back(id);
+rep('''                    const llama_token id = (llama_token) packed[0];
+                    if (getenv("LLAMA_MTP_HEAD_DEBUG")) {
+                        fprintf(stderr, "head draft seq=%d pos=%d row=%d tok=%d\\n", seq_id, dp.pos0, idx, id);
+                    }
+                    dp.result->push_back(id);
                 }
                 if (dp.result->size() < (size_t) params.n_min) dp.result->clear();''',
-    '''                    dp.result->push_back(id);
+    '''                    const llama_token id = (llama_token) packed[0];
+                    if (getenv("LLAMA_MTP_HEAD_DEBUG")) {
+                        fprintf(stderr, "head draft seq=%d pos=%d row=%d tok=%d\\n", seq_id, dp.pos0, idx, id);
+                    }
+                    dp.result->push_back(id);
                 }
                 } // s1_sync
                 if (dp.result->size() < (size_t) params.n_min) dp.result->clear();''')
@@ -128,10 +136,18 @@ rep('''                const llama_token id_sampled = common_sampler_sample(smpl
 
 # H. accept
 rep('''    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
-        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {''',
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+
+        const int32_t n_rows = verify_h_rows[seq_id];''',
     '''    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
         tm_span sp{&tm_accept_ms, "mtp_accept"}; tm_accept_calls++;
-        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {''')
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+
+        const int32_t n_rows = verify_h_rows[seq_id];''')
 
 open(p, "w").write(s)
 print("EDIT_OK")
