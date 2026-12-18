@@ -16,8 +16,8 @@ def name_of(r, *cols):
     return "?"
 ranges = collections.defaultdict(list)
 try:
-    for r in db.execute("select start, end, text, threadId from NVTX_EVENTS where end is not null and text like 'mtp_%' order by start"):
-        ranges[r["text"]].append((r["start"], r["end"], r["threadId"]))
+    for r in db.execute("select start, end, text, globalTid from NVTX_EVENTS where end is not null and text like 'mtp_%' order by start"):
+        ranges[r["text"]].append((r["start"], r["end"], r["globalTid"]))
 except Exception as e: print("NVTX err", e)
 for k, v in sorted(ranges.items()):
     durs = sorted((e-s)/1000.0 for s, e, _ in v)
@@ -33,7 +33,7 @@ def load(table, cols):
     except Exception as e: print(table, "err", e); return []
 kernels = load("CUPTI_ACTIVITY_KIND_KERNEL", "start,end,demangledName,shortName,gridX,gridY,gridZ,blockX")
 memcpys = load("CUPTI_ACTIVITY_KIND_MEMCPY", "start,end,bytes,copyKind")
-runtime = load("CUPTI_ACTIVITY_KIND_RUNTIME", "start,end,nameId,threadId")
+runtime = load("CUPTI_ACTIVITY_KIND_RUNTIME", "start,end,nameId,globalTid")
 syncs = load("CUPTI_ACTIVITY_KIND_SYNCHRONIZATION", "start,end,syncType")
 print(f"COUNTS kernels={len(kernels)} memcpy={len(memcpys)} runtime={len(runtime)} sync={len(syncs)}")
 def in_windows(rows, wins):
