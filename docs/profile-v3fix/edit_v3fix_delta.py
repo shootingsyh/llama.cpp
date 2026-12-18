@@ -34,7 +34,9 @@ open(p, "w").write(head + tail)
 
 # --- src/models/qwen4exp.cpp ---
 p = "src/models/qwen4exp.cpp"
-s = load(p)
+s_full = load(p)
+mark = s_full.index("llama_model_qwen4exp::graph_mtp::graph_mtp")
+s_head, s = s_full[:mark], s_full[mark:]
 s = rep(s,
     "    ggml_tensor * inp_out_ids = build_inp_out_ids();",
     "    // head mode small batches read cur0 from flat (all rows, output=false):\n"
@@ -62,5 +64,5 @@ s = rep(s,
     "    } else if (head_small) {\n"
     "        // fake logits only where inp_out_ids was skipped (v3fix 03956e53);\n"
     "        // large catch-up keeps real lm_head over flat_out, 0 output rows")
-open(p, "w").write(s)
+open(p, "w").write(s_head + s)
 print("DELTA_OK")
