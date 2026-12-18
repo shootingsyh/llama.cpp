@@ -16,8 +16,10 @@ def rep(s, old, new, n=1):
 p = "common/speculative.cpp"
 s = load(p)
 s = rep(s,
-    "llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ true);",
-    'llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ !getenv("LLAMA_MTP_HEAD_FILE"));')
+    "llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ is_mem_shared);\n"
+    "        llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ true);",
+    "llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ is_mem_shared);\n"
+    '        llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ !getenv("LLAMA_MTP_HEAD_FILE"));')
 # head-mode draft rows only: replace first occurrences after the head-mode marker
 mark = s.index("// hidden-only head mode")
 head, tail = s[:mark], s[mark:]
