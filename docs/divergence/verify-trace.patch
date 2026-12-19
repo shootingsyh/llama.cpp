@@ -1,0 +1,67 @@
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -8,6 +8,8 @@
+ #include <algorithm>
+ #include <cctype>
+ #include <climits>
++#include <cstdio>
++#include <cstdlib>
+ #include <cmath>
+ #include <cstring>
+ #include <random>
+@@ -695,6 +697,28 @@
+     return id;
+ }
+ 
++// divergence trace (env LLAMA_VERIFY_TRACE): per verify row, raw-logit top1/top2
++// margin and the draft token's logit, to locate argmax flips between reruns
++static void verify_trace_row(struct llama_context * ctx, int idx, int round, size_t i, llama_token draft_tok, llama_token sampled) {
++    if (!getenv("LLAMA_VERIFY_TRACE")) {
++        return;
++    }
++    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
++    const int n_vocab = llama_vocab_n_tokens(vocab);
++    const float * logits = llama_get_logits_ith(ctx, idx);
++    if (!logits) {
++        fprintf(stderr, "vtrace round=%d i=%zu draft=%d sampled=%d nologits\n", round, i, draft_tok, sampled);
++        return;
++    }
++    int top1 = 0;
++    float l1 = -1e30f, l2 = -1e30f;
++    for (int t = 0; t < n_vocab; t++) {
++        if (logits[t] > l1) { l2 = l1; l1 = logits[t]; top1 = t; }
++        else if (logits[t] > l2) { l2 = logits[t]; }
++    }
++    const float ld = draft_tok >= 0 ? logits[draft_tok] : 0.0f;
++    fprintf(stderr, "vtrace round=%d i=%zu draft=%d sampled=%d top1=%d l1=%.9g l2=%.9g margin=%.9g ldraft=%.9g\n",
++            round, i, draft_tok, sampled, top1, (double) l1, (double) l2, (double) (l1 - l2), (double) ld);
++}
++
+ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first) {
+     GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
+ 
+@@ -703,10 +725,14 @@
+ 
+     const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+ 
++    static int vtrace_round = 0;
++    const int round = vtrace_round++;
++
+     size_t i = 0;
+     for (; i < draft.size(); i++) {
+         const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+ 
++        verify_trace_row(ctx, idxs[i], round, i, draft[i], id);
++
+         common_sampler_accept(gsmpl, id, true);
+ 
+         result.push_back(id);
+@@ -721,6 +747,8 @@
+     if (i == draft.size()) {
+         const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+ 
++        verify_trace_row(ctx, idxs[i], round, i, -1, id);
++
+         common_sampler_accept(gsmpl, id, true);
+ 
+         result.push_back(id);
