@@ -608,6 +608,13 @@ struct mtp_head_weights {
     ggml_tensor * out_norm = nullptr; // HMTB only
 };
 
+// D2H v3 is archived opt-in only (see common/speculative.cpp): default
+// head mode is v1, LLAMA_MTP_HEAD_D2H=1 re-enables the v3fix path.
+static bool mtp_head_d2h_enabled() {
+    const char * env = getenv("LLAMA_MTP_HEAD_D2H");
+    return env && env[0] && strcmp(env, "0") != 0;
+}
+
 static const mtp_head_weights * mtp_head_load(ggml_tensor * ref, const char * env = "LLAMA_MTP_HEAD_FILE") {
     static mtp_head_weights * ws[2] = { nullptr, nullptr };
     static bool tried[2] = { false, false };
@@ -723,7 +730,8 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
             cb(logits, "result_output", -1);
             res->t_logits = logits;
             // pack argmax token ids into t_h_nextn row heads for host readout
-            // without copying full logits (head rows have output=false)
+            // (v1 still copies fake/full logits rows; D2H opt-in sets
+            // output=false so only the packed ids are read back)
             ggml_tensor * ids = ggml_cast(ctx0, ggml_top_k(ctx0, logits, 1), GGML_TYPE_F32); // [1, n_tokens]
             ggml_tensor * pad = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd*hc - 1, n_tokens), 0.0f);
             res->t_h_nextn = ggml_concat(ctx0, ids, pad, 0);
@@ -773,9 +781,10 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     }
 
     ggml_tensor * inp_pos     = build_inp_pos();
-    // head mode small batches read cur0 from flat (all rows, output=false):
-    // skip out_ids entirely, else the unreachable input is never allocated
-    ggml_tensor * inp_out_ids = (getenv("LLAMA_MTP_HEAD_FILE") && !hw_b && n_tokens <= 64)
+    // D2H opt-in small batches read cur0 from flat (all rows, output=false):
+    // skip out_ids entirely, else the unreachable input is never allocated.
+    // Default v1 keeps out_ids and reads cur0 from flat_out.
+    ggml_tensor * inp_out_ids = (getenv("LLAMA_MTP_HEAD_FILE") && mtp_head_d2h_enabled() && !hw_b && n_tokens <= 64)
         ? nullptr : build_inp_out_ids();
 
     ggml_tensor * h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
@@ -809,8 +818,9 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(res->t_h_nextn, "h_nextn", il);
     ggml_build_forward_expand(gf, res->t_h_nextn);
 
-    const bool head_small = getenv("LLAMA_MTP_HEAD_FILE") && !hw_b && n_tokens <= 64;
-    ggml_tensor * head_in = head_small ? flat : flat_out;
+    const bool head_d2h_small = getenv("LLAMA_MTP_HEAD_FILE") && mtp_head_d2h_enabled() && !hw_b && n_tokens <= 64;
+    const bool head_v1 = getenv("LLAMA_MTP_HEAD_FILE") && !mtp_head_d2h_enabled() && !hw_b;
+    ggml_tensor * head_in = head_d2h_small ? flat : flat_out;
     hc_mix head_mix = build_hc_mix(ggml_reshape_3d(ctx0, head_in, n_embd, hc, head_in->ne[1]),
             layer.nextn.hc_head_norm, layer.nextn.hc_head_down, layer.nextn.hc_head_up,
             nullptr, nullptr, il);
@@ -818,11 +828,13 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    if (head_small) {
+    if (head_v1 || head_d2h_small) {
         // pack cur0 into the first n_embd dims of t_h_nextn for host readout
-        // (draft h_nextn is otherwise unused in head mode; rows are unmasked)
-        ggml_tensor * rest = ggml_view_2d(ctx0, flat, n_embd*(hc-1), flat->ne[1],
-                                          flat->nb[1], n_embd*sizeof(float));
+        // (draft h_nextn is otherwise unused in head mode; v1 packs from
+        // flat_out/masked rows, D2H opt-in packs from flat/unmasked rows)
+        ggml_tensor * pack_src = head_d2h_small ? flat : flat_out;
+        ggml_tensor * rest = ggml_view_2d(ctx0, pack_src, n_embd*(hc-1), pack_src->ne[1],
+                                          pack_src->nb[1], n_embd*sizeof(float));
         res->t_h_nextn = ggml_concat(ctx0, cur, rest, 0);
         ggml_build_forward_expand(gf, res->t_h_nextn);
     }
@@ -835,13 +847,14 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         res->t_h_nextn = ggml_concat(ctx0, ids_t, pad, 0);
         ggml_build_forward_expand(gf, res->t_h_nextn);
         cur = ggml_view_2d(ctx0, logits, logits->ne[0], 1, logits->nb[1], 0);
-    } else if (head_small) {
-        // fake logits only where inp_out_ids was skipped: with out_ids present
-        // (large catch-up) the fill orphans flat_out/head_mix (t_embd is not
-        // expanded when t_logits exists), inp_out_ids is never allocated, and
-        // llm_graph_input_out_ids::set_input aborts on its null buffer.
-        // Large batches keep the real lm_head over flat_out; catch-up rows are
-        // output=false, so that is a 0-row matmul with no logits D2H either.
+    } else if (head_v1 || head_d2h_small) {
+        // fake logits in v1, or in D2H opt-in only where inp_out_ids was
+        // skipped. In D2H large catch-up, with out_ids present the fill would
+        // orphan flat_out/head_mix (t_embd is not expanded when t_logits
+        // exists), inp_out_ids would never be allocated, and
+        // llm_graph_input_out_ids::set_input would abort on its null buffer;
+        // those batches keep the real lm_head over flat_out instead
+        // (catch-up rows are output=false, a 0-row matmul).
         cur = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, model.output->ne[1], cur->ne[1]), 0.0f);
     } else {
         cur = build_lora_mm(model.output, cur);

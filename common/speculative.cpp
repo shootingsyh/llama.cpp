@@ -31,6 +31,14 @@
 #define SPEC_VOCAB_MAX_SIZE_DIFFERENCE  128
 #define SPEC_VOCAB_CHECK_START_TOKEN_ID 5
 
+// D2H v3 is archived opt-in only: it saved 0.07-0.09 ms/round in draft but
+// the unmasked side effect added ~0.37 ms/round to process fetch (net worse).
+// Default head mode is v1 (masked nextn, output=true draft rows).
+static bool mtp_head_d2h_enabled() {
+    const char * env = getenv("LLAMA_MTP_HEAD_D2H");
+    return env && env[0] && strcmp(env, "0") != 0;
+}
+
 // Rebuild seq_id's draft sampler at the target's temperature: rejection weighs q against p, so
 // both have to sample alike. Only temp and seed carry over; the draft keeps its own top_k.
 static void spec_retune(
@@ -2052,7 +2060,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         chain_heads   = n_mtp_layers > 1 && !is_mem_shared;
 
         llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ is_mem_shared);
-        llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ !getenv("LLAMA_MTP_HEAD_FILE"));
+        llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ !(getenv("LLAMA_MTP_HEAD_FILE") && mtp_head_d2h_enabled()));
 
         if (chain_heads) {
             this->params.n_max = std::min(this->params.n_max, n_mtp_layers);
@@ -2323,7 +2331,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 dp.result_q = nullptr;
                 common_sampler_reset(smpls[seq_id].get());
                 batch.clear();
-                const int32_t idx0 = batch.add(dp.id_last, dp.pos0, seq_id, false);
+                const int32_t idx0 = batch.add(dp.id_last, dp.pos0, seq_id, !mtp_head_d2h_enabled());
                 batch.set_embd_state(idx0, { pending_h[seq_id].data(), 1, (size_t) n_embd });
                 if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) continue;
                 const float * cur0p = llama_get_embeddings_nextn_ith(ctx_dft, idx0); // cur0 packed in first n_cur dims
@@ -2331,9 +2339,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 std::vector<float> cur0(cur0p, cur0p + n_cur);
                 batch.clear();
                 llama_pos pos1 = dp.pos0 + 1, pos2 = dp.pos0 + 2;
-                const int32_t i1 = batch.add_embd({ cur0.data(), 1, (size_t) n_cur }, &pos1, seq_id, false);
+                const int32_t i1 = batch.add_embd({ cur0.data(), 1, (size_t) n_cur }, &pos1, seq_id, !mtp_head_d2h_enabled());
                 batch.set_embd_state(i1, { zeros_h.data(), 1, (size_t) n_embd });
-                const int32_t i2 = batch.add_embd({ cur0.data(), 1, (size_t) n_cur }, &pos2, seq_id, false);
+                const int32_t i2 = batch.add_embd({ cur0.data(), 1, (size_t) n_cur }, &pos2, seq_id, !mtp_head_d2h_enabled());
                 batch.set_embd_state(i2, { zeros_h.data(), 1, (size_t) n_embd });
                 if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) continue;
                 for (int32_t idx : { i1, i2 }) {

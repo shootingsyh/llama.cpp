@@ -23,6 +23,10 @@ LLAMA_MTP_HEAD_FILE=/home/shootingsyh/hidden-mtp/headA_stageA_scratch.bin
   static ggml context on the output tensor's buffer type.
 - `LLAMA_MTP_HEAD_FILE_B` selects the variant-B path (head imputes `emb(d1)`,
   blk40 still runs as step1); `LLAMA_MTP_HEAD_DEBUG` prints draft ids.
+- Default head mode is **v1** (masked ctx_dft nextn, output=true draft rows).
+  The D2H v3 path is archived opt-in only: `LLAMA_MTP_HEAD_D2H=1` re-enables
+  output=false head rows + unmasked ctx_dft; unset or `0` keeps v1. See the
+  closure note at the end for why.
 
 Training (Stage A, 2026-12-17): 3.67M draft-cur samples self-distilled from
 WikiText + source code seeds, mixed prompt lengths 1k–32k, 4 epochs.
@@ -185,3 +189,17 @@ at 32k or 128k catch-up. short128 hash identical across variants
 (trajectory nondeterminism). Unmasked h_nextn catch-up D2H shows up as
 only ~+0.9% prompt_ms at 32k and ~+0.15% at 128k (async, overlapped).
 Production restored health ok, WSL repo clean @630d9923e.
+
+## D2H closed, default back to v1 (2026-12-18)
+
+Re-profile of the v3fix build (same-session A/B/A vs v1, r2 FT head,
+tiered+split pool 262144) showed the logits D2H really is gone
+(draft memcpy 3.34MB -> 0.32MB/round) but draft only saves
+0.07-0.09 ms/round, not the expected 0.3-0.5: sync wait is graph
+pipeline drain, not memcpy. Worse, the unmasked ctx_dft side effect
+adds ~+0.37 ms/round to process fetch (0.05 -> 0.43 ms/round at 32k),
+so draft+process is net +0.28/+0.29 ms/round vs v1 at 32k/128k.
+Even fully fixing process fetch caps the win at ~0.09 ms/round
+(<1% decode). Decision: default head mode returns to v1; the v3 code
+stays in tree archived behind `LLAMA_MTP_HEAD_D2H=1` (unset/`0` = v1),
+prior commits are not rolled back.
