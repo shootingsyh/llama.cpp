@@ -33,9 +33,11 @@ int main(int argc,char**argv){
     auto gA = capture(s,69,3000,8,1);    // draft s0
     auto gB = capture(s,34,3000,8,1);    // draft s1
     auto gV = capture(s,40,60000,64,2);  // verify-like busy
-    // merged graph
+    // merged graph: recapture kernels directly (graph launch not capturable)
     cudaGraph_t g; CK(cudaStreamBeginCapture(s,cudaStreamCaptureModeGlobal));
-    CK(cudaGraphLaunch(gA,s)); CK(cudaGraphLaunch(gB,s)); CK(cudaGraphLaunch(gV,s));
+    for(int i=0;i<69;i++) small<<<8,128,0,s>>>(3000,i); write_tok<<<1,32,0,s>>>();
+    for(int i=0;i<34;i++) small<<<8,128,0,s>>>(3000,i); write_tok<<<1,32,0,s>>>();
+    for(int i=0;i<40;i++) small<<<64,128,0,s>>>(60000,i); accept_k<<<1,32,0,s>>>();
     CK(cudaStreamEndCapture(s,&g)); cudaGraphExec_t gM;
     CK(cudaGraphInstantiate(&gM,g,nullptr,nullptr,0)); cudaGraphDestroy(g);
     int h_tok=0;
