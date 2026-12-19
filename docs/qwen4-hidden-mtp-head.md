@@ -213,3 +213,10 @@ one host sync per draft round instead of two (no cur0 host readout,
 no second llama_process/graph build). Verify batch assembly and
 acceptance stay on the host; this is not the full device loop
 (stage B). Default off = v1 two-step draft unchanged.
+
+ABAB (r2 FT, tiered+split, eng_code 32k/128k x 2048, td100
+contention): ms/round v1 17.55/17.55 vs queue 16.97/17.06 at 32k,
+v1 18.90/19.23 vs queue 18.20/18.30 at 128k (decode +~5% at 128k).
+short128 hash and draft counts identical; acceptance unchanged
+except one trajectory outlier at 32k. Clean-condition remeasure
+pending before considering default-on or stage B.
