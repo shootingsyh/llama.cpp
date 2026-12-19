@@ -220,3 +220,28 @@ v1 18.90/19.23 vs queue 18.20/18.30 at 128k (decode +~5% at 128k).
 short128 hash and draft counts identical; acceptance unchanged
 except one trajectory outlier at 32k. Clean-condition remeasure
 pending before considering default-on or stage B.
+
+### Stage A clean retest (2026-12-18 evening)
+
+td100 learner finished; only eval_q100 light contention remained
+(GPU 0-6% before load, ~1 CPU core). ABAB v1 vs queue, r2 FT,
+tiered+split, eng_code 32k/128k x2048 greedy seed42:
+
+| variant | prompt | acc | mean_len | ms/round | decode |
+|---|---|---:|---:|---:|---:|
+| v1 / v1b | 32k | 0.914 / 0.899 | 2.829 / 2.800 | 11.56 / 11.60 | 244.7 / 241.3 |
+| queue / queueb | 32k | 0.779 / 0.796 | 2.560 / 2.594 | 11.16 / 11.83 | 229.4 / 219.4 |
+| v1 / v1b | 128k | 0.907 / 0.919 | 2.815 / 2.840 | 12.75 / 12.64 | 220.9 / 224.7 |
+| queue / queueb | 128k | 0.917 / 0.907 | 2.837 / 2.815 | 12.32 / 12.15 | 230.3 / 231.7 |
+
+short128 hash identical all four (94c3845dadd4a038, draft 108/73),
+queue ms/round 8.94/8.84 vs v1 10.54/9.58.
+
+Verdict: NOT default-on. 128k queue wins (+3.7% decode, -0.46
+ms/round) and short wins, but 32k queue acceptance drops both
+rounds (0.78-0.80 vs 0.90-0.91) and decode falls ~7.6% despite
+similar ms/round. Contended ABAB had hidden this (one queue round
+0.743 was dismissed as trajectory outlier; clean retest shows it
+systematic at 32k). Queue stays opt-in
+(LLAMA_MTP_QUEUE_AHEAD=1). Next: find why merged graph changes
+d2 proposals at 32k (numeric path difference) before any default.
