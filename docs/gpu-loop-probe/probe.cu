@@ -30,14 +30,14 @@ int main(int argc,char**argv){
     int rounds = argc>1?atoi(argv[1]):2000;
     cudaStream_t s; CK(cudaStreamCreate(&s));
     // calibrate: small kernel iters -> aim ~2.5us/kernel at grid 8
-    auto gA = capture(s,69,3000,8,1);    // draft s0
-    auto gB = capture(s,34,3000,8,1);    // draft s1
-    auto gV = capture(s,40,60000,64,2);  // verify-like busy
+    auto gA = capture(s,69,300,8,1);    // draft s0
+    auto gB = capture(s,34,300,8,1);    // draft s1
+    auto gV = capture(s,40,6000,64,2);  // verify-like busy
     // merged graph: recapture kernels directly (graph launch not capturable)
     cudaGraph_t g; CK(cudaStreamBeginCapture(s,cudaStreamCaptureModeGlobal));
-    for(int i=0;i<69;i++) small<<<8,128,0,s>>>(3000,i); write_tok<<<1,32,0,s>>>();
-    for(int i=0;i<34;i++) small<<<8,128,0,s>>>(3000,i); write_tok<<<1,32,0,s>>>();
-    for(int i=0;i<40;i++) small<<<64,128,0,s>>>(60000,i); accept_k<<<1,32,0,s>>>();
+    for(int i=0;i<69;i++) small<<<8,128,0,s>>>(300,i); write_tok<<<1,32,0,s>>>();
+    for(int i=0;i<34;i++) small<<<8,128,0,s>>>(300,i); write_tok<<<1,32,0,s>>>();
+    for(int i=0;i<40;i++) small<<<64,128,0,s>>>(6000,i); accept_k<<<1,32,0,s>>>();
     CK(cudaStreamEndCapture(s,&g)); cudaGraphExec_t gM;
     CK(cudaGraphInstantiate(&gM,g,nullptr,nullptr,0)); cudaGraphDestroy(g);
     int h_tok=0;
@@ -81,9 +81,9 @@ int main(int argc,char**argv){
         if(i%8==7) CK(cudaStreamSynchronize(s));}});
     // no-graph reference: 103 raw launches + sync
     bench("draft raw launches sync",[&](int n){for(int i=0;i<n;i++){
-        for(int k=0;k<69;k++) small<<<8,128,0,s>>>(3000,k);
+        for(int k=0;k<69;k++) small<<<8,128,0,s>>>(300,k);
         CK(cudaStreamSynchronize(s));
-        for(int k=0;k<34;k++) small<<<8,128,0,s>>>(3000,k);
+        for(int k=0;k<34;k++) small<<<8,128,0,s>>>(300,k);
         CK(cudaStreamSynchronize(s));}});
     printf("h_tok=%d\n",h_tok);
     return 0;
