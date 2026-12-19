@@ -6,7 +6,7 @@
 #include <cstdlib>
 #include <chrono>
 #include <vector>
-#define CK(x) do{auto e=(x); if(e){printf("CUDA ERR %s %d\n",cudaGetErrorString(e),__LINE__);exit(1);}}while(0)
+#define CK(x) do{auto _e=(x); if(_e){printf("CUDA ERR %s %d\n",cudaGetErrorString(_e),__LINE__);exit(1);}}while(0)
 __device__ int g_token; __device__ int g_pos; __device__ float g_sink;
 __global__ void small(int iters, int seed){
     float x = seed + threadIdx.x;
