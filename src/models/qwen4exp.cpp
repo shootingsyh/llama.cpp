@@ -619,7 +619,7 @@ static bool mtp_head_d2h_enabled() {
 // draft graph also runs the head MLP and lm_head, packing [d1, d2] ids.
 static bool mtp_queue_ahead_enabled() {
     const char * env = getenv("LLAMA_MTP_QUEUE_AHEAD");
-    return env && env[0] && strcmp(env, "0") != 0;
+    return !env || !env[0] || strcmp(env, "0") != 0;
 }
 
 static const mtp_head_weights * mtp_head_load(ggml_tensor * ref, const char * env = "LLAMA_MTP_HEAD_FILE") {

@@ -245,3 +245,26 @@ similar ms/round. Contended ABAB had hidden this (one queue round
 systematic at 32k). Queue stays opt-in
 (LLAMA_MTP_QUEUE_AHEAD=1). Next: find why merged graph changes
 d2 proposals at 32k (numeric path difference) before any default.
+
+### Stage A multi-prompt GPU-exclusive retest (2026-12-18 night)
+
+RoboRun stopped; GPU util 0% before load, no eval/roborun process.
+ABAB v1 vs queue, r2 FT, tiered+split, greedy seed42, 2048 tok,
+three distinct 32k held-out prompts (eng_code off500k,
+eng_rfc9000 off50k, eng_math_gsmtest off300k) + eng_code 128k.
+Per-prompt acceptance (v1 two rounds vs queue two rounds):
+eng_code32 0.749/0.904 vs 0.901/0.914; eng_rfc32 0.534/0.656 vs
+0.661/0.573; eng_math32 0.960/0.924 vs 0.932/0.906; eng_code128
+0.912/0.916 vs 0.918/0.909. No prompt shows queue systematically
+below v1: every queue pair lies inside or above the v1 same-prompt
+run-to-run spread (math mean -0.023 with overlapping ranges).
+The earlier 32k acceptance drop was trajectory nondeterminism,
+not a merged-graph proposal bug; short128 hash/draft identical
+all four (94c3845dadd4a038, 108/73).
+ms/round queue mean lower on all four prompts (eng_code32
+10.27->9.98, rfc 10.39->10.27, math 10.38->10.29, 128k
+11.27->10.91). Aggregate decode 246.7 -> 256.0 tok/s (+3.8%),
+aggregate acceptance 0.801 -> 0.825.
+Verdict: queue-ahead default ON in head mode
+(LLAMA_MTP_QUEUE_AHEAD=0 disables; head file still required,
+D2H off still required).

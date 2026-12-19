@@ -39,11 +39,11 @@ static bool mtp_head_d2h_enabled() {
     return env && env[0] && strcmp(env, "0") != 0;
 }
 
-// Stage A queue-ahead (opt-in): merge draft step0+step1 into one graph so
+// Stage A queue-ahead (default on in head mode, LLAMA_MTP_QUEUE_AHEAD=0 disables): merge draft step0+step1 into one graph so
 // the round enqueues once and syncs once to read the packed draft ids.
 static bool mtp_queue_ahead_enabled() {
     const char * env = getenv("LLAMA_MTP_QUEUE_AHEAD");
-    return env && env[0] && strcmp(env, "0") != 0;
+    return !env || !env[0] || strcmp(env, "0") != 0;
 }
 
 // Rebuild seq_id's draft sampler at the target's temperature: rejection weighs q against p, so
