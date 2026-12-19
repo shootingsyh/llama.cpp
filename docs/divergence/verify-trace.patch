@@ -9,7 +9,7 @@
  #include <cmath>
  #include <cstring>
  #include <random>
-@@ -695,6 +697,28 @@
+@@ -695,6 +697,30 @@
      return id;
  }
  
@@ -40,7 +40,7 @@
  std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first) {
      GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
  
-@@ -703,10 +725,14 @@
+@@ -703,10 +727,15 @@
  
      const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
  
@@ -56,7 +56,7 @@
          common_sampler_accept(gsmpl, id, true);
  
          result.push_back(id);
-@@ -721,6 +747,8 @@
+@@ -721,6 +750,8 @@
      if (i == draft.size()) {
          const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
  
