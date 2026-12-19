@@ -129,8 +129,9 @@ llama_kv_cache::llama_kv_cache(
             const char * env_cache = getenv("LLAMA_KV_TIERED_CACHE_ROWS");
             tiered_cache_rows = env_cache != nullptr ? (uint32_t) std::max(0, atoi(env_cache)) : cache_rows_default;
             // grouped prefill chunks stage into a temporary staging pair with this many
-            // overflow rows past the cache slots, so a 16-group chunk (128 tokens) does
-            // not run past the staging and read the sentinel. one pair is shared by the
+            // overflow rows past the cache slots, so an 8-group chunk (64 tokens, the
+            // default) does not run past the staging and read the sentinel. one pair
+            // is shared by the
             // layers and chunks, which attend one after another; decode keeps the layer
             // cache and its cache_rows overflow rows
             const char * env_ovf = getenv("LLAMA_KV_TIERED_OVF_ROWS");
@@ -150,15 +151,16 @@ llama_kv_cache::llama_kv_cache(
                     __func__, tiered_stg_rows, tiered_cache_rows, tiered_ovf_rows,
                     tiered_sa ? ", set-associative staging cache (decode lists only)" : "");
             if (tiered_cache_rows > 0) {
-                // a grouped chunk is 16 groups of 8 tokens, each token selecting at most
-                // indexer_top_k + kpool cells, so its distinct live cells are bounded by
-                // 128*(top_k + kpool). the resolve can stage at most slots + overflow of
-                // them (hits already in slots included, overflow rows are per entry, not
-                // deduplicated); past that the excess reads the zero sentinel. warn at
-                // construction, where the numbers are known, instead of only counting it
-                // at resolve time. the bound is loose: selections overlap heavily, so the
-                // measured overflow demand of a 16-group chunk is far below it
-                const uint64_t distinct_max = 128ull*(hparams.indexer_top_k + hparams.indexer_kpool);
+                // a grouped chunk is 8 groups of 8 tokens by default, each token
+                // selecting at most indexer_top_k + kpool cells, so its distinct live
+                // cells are bounded by 64*(top_k + kpool). the resolve can stage at
+                // most slots + overflow of them (hits already in slots included,
+                // overflow rows are per entry, not deduplicated); past that the excess
+                // reads the zero sentinel. warn at construction, where the numbers are
+                // known, instead of only counting it at resolve time. the bound is
+                // loose: selections overlap heavily, and the measured distinct count
+                // of an 8-group chunk fits the default staging even at 128k context
+                const uint64_t distinct_max = 64ull*(hparams.indexer_top_k + hparams.indexer_kpool);
                 const uint64_t capacity = uint64_t(tiered_cache_rows) + tiered_ovf_rows;
                 if (capacity < distinct_max) {
                     LLAMA_LOG_WARN("%s: tiered cache rows %u + overflow rows %u stage at most %llu entries per chunk, "

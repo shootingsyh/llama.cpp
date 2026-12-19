@@ -1498,9 +1498,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             // chunk serializes 64 small attentions per prompt ubatch (prefill 1294 tok/s)
             // with the staging cache the rows live in the layer cache, not in chunk slices.
             // grouped (prefill) chunks stage into the temporary staging pair with a large
-            // overflow area, so 16 groups fit without reading the sentinel; decode lists
-            // (n_group == 1) and chunks of at most 4 groups keep the layer cache directly
-            int64_t chunk_max = mctx_cur->get_tiered_cache_rows() > 0 ? 16 :
+            // overflow area. 8 groups is the default: at 16 groups the chunk distinct
+            // count passes the staging capacity on long prompts (128k: ~0.5M sentinel
+            // entries) and the trajectory stays nondeterministic even when no entry
+            // overflows at 32k; at 8 groups the distinct count fits the staging at
+            // 128k and two runs are bit-identical (with the resolve retry pass for
+            // attempts-exhausted entries, see ggml_internal_cache_resolve). decode
+            // lists (n_group == 1) and chunks of at most 4 groups keep the layer
+            // cache directly
+            int64_t chunk_max = mctx_cur->get_tiered_cache_rows() > 0 ? 8 :
                 std::max<int64_t>(1, mctx_cur->get_tiered_stg_rows()/(n_res + 1));
             // diagnostic: LLAMA_KV_TIERED_CHUNK_GROUPS=N sets the groups per chunk exactly
             if (const char * env_chunk = getenv("LLAMA_KV_TIERED_CHUNK_GROUPS")) {
