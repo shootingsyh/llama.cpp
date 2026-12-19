@@ -73,3 +73,16 @@ max(ovf,cache)）随之不 shipped——它只在 ovf 扩容档才需要，且 l
 注：retry 档构建带 reasons 插桩 + sizing fix + temp-force（chunk8 不受
 temp-force 影响）；committed 代码只含 chunk8 默认 + retry + 注释/bound 更新，
 验证段见 progress.md 同日条。
+
+## 先 commit 后验
+
+fork qwen4-special b6bbbb42 → **f6ca1b5a**（chunk8 默认 + retry pass +
+注释/bound + 本报告/脚本，Git Data API）。上机验证 committed 代码（patch 栈 +
+edit_default8 + edit_retry_final，无 reasons/sizing/temp-force，无 chunk/ovf env，
+即新默认）：eng_code32 三跑 overflow 0/0/0、hash 全同 462ee0d7（与 c8retry
+同）、acceptance 0.9001、draft 1462/1316、prefill 4787/4881/5069 tok/s、
+decode 285/279/283、ms/轮 9.83/10.04/9.88；eng_code128 单跑 overflow 0、
+hash b50dc529（与 c8retry_128 同）、prefill 3868、decode 266、ms/轮 10.58。
+收尾 production health ok、18081 无残留、WSL repo clean @630d9923e
+（revert+rebuild）。未动 RoboRun/Ariad/upstream，production 未部署此默认
+（master build、无 tiered env）。
