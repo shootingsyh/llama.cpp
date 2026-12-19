@@ -203,3 +203,13 @@ Even fully fixing process fetch caps the win at ~0.09 ms/round
 (<1% decode). Decision: default head mode returns to v1; the v3 code
 stays in tree archived behind `LLAMA_MTP_HEAD_D2H=1` (unset/`0` = v1),
 prior commits are not rolled back.
+
+## Stage A queue-ahead (2026-12-18, opt-in)
+
+`LLAMA_MTP_QUEUE_AHEAD=1` (with head file, D2H off) merges draft
+step0+step1 into one graph: blk40 -> cur0 -> [lm_head(cur0),
+lm_head(f(cur0))] in a single enqueue, ids packed into h_nextn[0..1],
+one host sync per draft round instead of two (no cur0 host readout,
+no second llama_process/graph build). Verify batch assembly and
+acceptance stay on the host; this is not the full device loop
+(stage B). Default off = v1 two-step draft unchanged.

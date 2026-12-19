@@ -615,6 +615,13 @@ static bool mtp_head_d2h_enabled() {
     return env && env[0] && strcmp(env, "0") != 0;
 }
 
+// Stage A queue-ahead (opt-in, see common/speculative.cpp): single-token
+// draft graph also runs the head MLP and lm_head, packing [d1, d2] ids.
+static bool mtp_queue_ahead_enabled() {
+    const char * env = getenv("LLAMA_MTP_QUEUE_AHEAD");
+    return env && env[0] && strcmp(env, "0") != 0;
+}
+
 static const mtp_head_weights * mtp_head_load(ggml_tensor * ref, const char * env = "LLAMA_MTP_HEAD_FILE") {
     static mtp_head_weights * ws[2] = { nullptr, nullptr };
     static bool tried[2] = { false, false };
@@ -828,7 +835,19 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    if (head_v1 || head_d2h_small) {
+    const mtp_head_weights * hw_q = (head_v1 && mtp_queue_ahead_enabled() && ubatch.token && n_tokens == 1 && cur->ne[1] == 1)
+        ? mtp_head_load(model.output) : nullptr;
+    if (hw_q) {
+        // merged step0+step1: [lm_head(cur0), lm_head(f(cur0))] in one graph,
+        // ids packed into t_h_nextn[0..1] for the single host sync
+        ggml_tensor * both = ggml_concat(ctx0, cur, mtp_head_apply(ctx0, hw_q, cur), 1); // [n_embd, 2]
+        ggml_tensor * logits = build_lora_mm(model.output, both);
+        ggml_tensor * ids = ggml_cast(ctx0, ggml_top_k(ctx0, logits, 1), GGML_TYPE_F32); // [1, 2]
+        ggml_tensor * ids_t = ggml_cont(ctx0, ggml_transpose(ctx0, ids)); // [2, 1]
+        ggml_tensor * pad = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd*hc - 2, 1), 0.0f);
+        res->t_h_nextn = ggml_concat(ctx0, ids_t, pad, 0);
+        ggml_build_forward_expand(gf, res->t_h_nextn);
+    } else if (head_v1 || head_d2h_small) {
         // pack cur0 into the first n_embd dims of t_h_nextn for host readout
         // (draft h_nextn is otherwise unused in head mode; v1 packs from
         // flat_out/masked rows, D2H opt-in packs from flat/unmasked rows)
@@ -847,7 +866,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         res->t_h_nextn = ggml_concat(ctx0, ids_t, pad, 0);
         ggml_build_forward_expand(gf, res->t_h_nextn);
         cur = ggml_view_2d(ctx0, logits, logits->ne[0], 1, logits->nb[1], 0);
-    } else if (head_v1 || head_d2h_small) {
+    } else if (hw_q || head_v1 || head_d2h_small) {
         // fake logits in v1, or in D2H opt-in only where inp_out_ids was
         // skipped. In D2H large catch-up, with out_ids present the fill would
         // orphan flat_out/head_mix (t_embd is not expanded when t_logits

@@ -39,6 +39,13 @@ static bool mtp_head_d2h_enabled() {
     return env && env[0] && strcmp(env, "0") != 0;
 }
 
+// Stage A queue-ahead (opt-in): merge draft step0+step1 into one graph so
+// the round enqueues once and syncs once to read the packed draft ids.
+static bool mtp_queue_ahead_enabled() {
+    const char * env = getenv("LLAMA_MTP_QUEUE_AHEAD");
+    return env && env[0] && strcmp(env, "0") != 0;
+}
+
 // Rebuild seq_id's draft sampler at the target's temperature: rejection weighs q against p, so
 // both have to sample alike. Only temp and seed carry over; the draft keeps its own top_k.
 static void spec_retune(
@@ -2312,6 +2319,33 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     const llama_token id = (llama_token) packed[k];
                     if (getenv("LLAMA_MTP_HEAD_DEBUG")) {
                         fprintf(stderr, "headB draft seq=%d pos=%d k=%d tok=%d\n", seq_id, dp.pos0, k, id);
+                    }
+                    dp.result->push_back(id);
+                }
+                if (dp.result->size() < (size_t) params.n_min) dp.result->clear();
+            }
+            return;
+        }
+
+        // Stage A queue-ahead: one merged graph (blk40 -> head MLP -> lm_head)
+        // packs [d1, d2] into h_nextn[0..1]; one enqueue, one sync per round.
+        // Verify batch assembly and acceptance stay on the host.
+        if (getenv("LLAMA_MTP_HEAD_FILE") && mtp_queue_ahead_enabled() && !mtp_head_d2h_enabled()) {
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                auto & dp = dparams[seq_id];
+                if (!dp.drafting) continue;
+                dp.result_q = nullptr;
+                common_sampler_reset(smpls[seq_id].get());
+                batch.clear();
+                const int32_t idx0 = batch.add(dp.id_last, dp.pos0, seq_id, true);
+                batch.set_embd_state(idx0, { pending_h[seq_id].data(), 1, (size_t) n_embd });
+                if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) continue;
+                const float * packed = llama_get_embeddings_nextn_ith(ctx_dft, idx0);
+                if (!packed) continue;
+                for (int k = 0; k < 2 && (int) dp.result->size() < params.n_max; k++) {
+                    const llama_token id = (llama_token) packed[k];
+                    if (getenv("LLAMA_MTP_HEAD_DEBUG")) {
+                        fprintf(stderr, "head queue draft seq=%d pos=%d k=%d tok=%d\n", seq_id, dp.pos0, k, id);
                     }
                     dp.result->push_back(id);
                 }
