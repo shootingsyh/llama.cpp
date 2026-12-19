@@ -72,3 +72,26 @@ stats 复现），争用下一跑曾 959ad18f。distinct 随上下文涨：128k 
 在容量低于上界时照常触发。chunk 16 组（env）上界 262656 仍可溢出，
 非默认、警告口径按默认 chunk 计。注释同步修正「overflow rows per
 entry」旧说法（行按 distinct、计数按 entry）。
+
+## 先 commit 后验
+
+fork qwen4-special 9f297649 → **edac099a**（ovf 16× + 注释 + 本报告/
+脚本，Git Data API）。上机验证 committed 代码（patch 栈 + default8 +
+retry + edit_ovf，kv md5 a0a38420 与 fork 一致，无 chunk/ovf env 即新
+默认；RoboRun eval_q100 争用，速度相对比较）：
+- 32k 两跑：overflow 0/0，hash 全同 462ee0d7（与改前默认同），
+  acceptance 0.9001/0.9001，prefill 4175/3735 tok/s（争用，独占时
+  4884），decode 250/240。
+- 128k 单跑：overflow 0，hash 959ad18f（争用变体，独占/stats 跑为
+  b50dc529），acceptance 0.9228，prefill 3077，decode 231。
+- 256k 两跑：overflow 0/0，hash f898419f / efe12554 异（非确定源未
+  修，见上），acceptance 0.7719/0.8787，prefill 2629/2613，decode
+  178/193。带 stats 一跑 overflow 0，staged max 57019、pinned_ovf
+  max 48845（新容量 139264，余量 2.4×），构造警告不再触发。
+- prefill 代价变化未隔离：争用使各档绝对速度低于独占基线（32k
+  -15~-24%），机制上 temp 对只多分配 81920 行、逐 chunk 拷贝/fill/FA
+  流量不变，预期无代价；要干净数字需 GPU 独占复测。server 显存
+  256k ctx 约 24979 MiB（含 eval 基线 1854 MiB）。
+收尾 production health ok、18081 无残留、WSL repo clean @630d9923e
+（revert+rebuild）。未动 RoboRun/Ariad/upstream，production 未部署
+（master build、无 tiered env）。
